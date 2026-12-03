@@ -2,7 +2,8 @@ import datetime
 import unittest
 import uuid
 
-from tinypg.heaptuple import deform_tuple, fill_tuple, form_tuple, make_desc, read_header
+from tinypg.heaptuple import (deform_tuple, fill_tuple, form_tuple, make_desc, read_header,
+                              to_datums)
 from tinypg.page import maxalign
 from tinypg.types import lookup
 
@@ -18,7 +19,7 @@ class LayoutTest(unittest.TestCase):
 
     def test_nulls_take_no_bytes_and_move_what_follows(self):
         desc = make_desc(["bool", "bigint", "bool", "bigint", "bool", "bigint"])
-        data, bitmap, _, placed = fill_tuple([True, None, True, 4, None, 6], desc)
+        data, bitmap, _, placed = fill_tuple(to_datums([True, None, True, 4, None, 6], desc), desc)
         self.assertEqual(bitmap, bytearray([0b101101]))
         self.assertEqual([p and p[1] for p in placed], [0, None, 1, 8, None, 16])
         self.assertEqual(len(data), 24)

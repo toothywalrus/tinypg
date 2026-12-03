@@ -5,7 +5,8 @@ field for field and byte for byte. The columns are laid out as
 heap_fill_tuple() and fill_val() in src/backend/access/common/heaptuple.c
 lay them out: each value aligned to its type's typalign, nulls taking no
 space at all, short varlenas with a 1-byte header and no alignment.
-What tinypg leaves out: TOAST, and every infomask bit it has no use for yet.
+Values too big for a page are TOAST's (toast.py). What tinypg leaves out:
+every infomask bit it has no use for yet.
 """
 
 import struct
@@ -24,6 +25,7 @@ SIZEOF_HEAP_TUPLE_HEADER = TUPLE_HEADER.size    # 23
 # t_infomask bits tinypg sets (htup_details.h has the full list)
 HEAP_HASNULL = 0x0001        # there is a null bitmap
 HEAP_HASVARWIDTH = 0x0002    # some column is variable width
+HEAP_HASEXTERNAL = 0x0004    # some column is a TOAST pointer
 HEAP_XMAX_INVALID = 0x0800   # nobody deleted or locked this tuple
 # t_infomask2: the low 11 bits are the number of columns
 HEAP_NATTS_MASK = 0x07FF
@@ -32,16 +34,15 @@ HEAP_NATTS_MASK = 0x07FF
 MAX_HEAP_TUPLES_PER_PAGE = ((BLCKSZ - SIZE_OF_PAGE_HEADER)
                             // (maxalign(SIZEOF_HEAP_TUPLE_HEADER)
                                 + SIZE_OF_ITEM_ID))              # 291
-# TOAST_TUPLE_THRESHOLD: above this PostgreSQL compresses or moves values
-# out of line (TOAST), so a tuple's bytes would no longer match.
-TOAST_TUPLE_THRESHOLD = 2032
 
 
 class Attr(NamedTuple):
-    """One column of a table: pg_attribute's name, type and attstorage."""
+    """One column of a table: pg_attribute's name, type, attstorage and
+    attcompression ("" for the default, "p" pglz, "l" lz4)."""
     name: str
     type: Type
     storage: str
+    compression: str = ""
 
 
 def make_desc(specs):
@@ -56,7 +57,8 @@ def make_desc(specs):
             typ, _, storage = s.partition(":")
             s = {"type": typ, "storage": storage}
         t = lookup(s["type"])
-        desc.append(Attr(s.get("name") or f"c{i + 1}", t, s.get("storage") or t.storage))
+        desc.append(Attr(s.get("name") or f"c{i + 1}", t, s.get("storage") or t.storage,
+                         s.get("compression") or ""))
     return desc
 
 
@@ -76,12 +78,15 @@ def fill_val(data, datum, att):
     """fill_val(): append one non-null value to the data area.
 
     Returns how it was stored: (start of any padding, start of the value,
-    end, form), the form being "fixed", "1b", "1b-converted" or "4b".
+    end, form), the form being "fixed", "external", "1b", "1b-converted"
+    or "4b".
     """
     pad_from = len(data)
     if att.type.len > 0:                               # fixed length
         form = "fixed"
         data += bytes(align(len(data), ALIGN[att.type.align]) - len(data))
+    elif varatt.is_external(datum):                    # TOAST pointer: no alignment
+        form = "external"
     elif varatt.is_short(datum):                       # already short: no alignment
         form = "1b"
     elif att.storage != "p" and varatt.can_make_short(datum):
@@ -94,26 +99,33 @@ def fill_val(data, datum, att):
     return pad_from, start, len(data), form
 
 
-def fill_tuple(values, desc):
+def fill_tuple(datums, desc):
     """heap_fill_tuple(): the data area, the null bitmap (or None), the
-    infomask bits, and where each value went (for trace-layout)."""
+    infomask bits, and where each value went (for trace-layout).
+    datums are to_datum()'s bytes, or None for NULL."""
     data = bytearray()
     infomask = 0
     bitmap = None
     placed = []
-    if any(v is None for v in values):
+    if any(d is None for d in datums):
         infomask |= HEAP_HASNULL
-        bitmap = bytearray((len(values) + 7) // 8)    # BITMAPLEN(natts)
-    for i, (value, att) in enumerate(zip(values, desc)):
-        if value is None:
+        bitmap = bytearray((len(datums) + 7) // 8)    # BITMAPLEN(natts)
+    for i, (datum, att) in enumerate(zip(datums, desc)):
+        if datum is None:
             placed.append(None)           # a 0 bit in the bitmap, no bytes
             continue
         if bitmap is not None:
             bitmap[i // 8] |= 1 << (i % 8)
         if att.type.len == -1:
             infomask |= HEAP_HASVARWIDTH
-        placed.append(fill_val(data, to_datum(value, att), att))
+            if varatt.is_external(datum):
+                infomask |= HEAP_HASEXTERNAL
+        placed.append(fill_val(data, datum, att))
     return data, bitmap, infomask, placed
+
+
+def to_datums(values, desc):
+    return [None if v is None else to_datum(v, a) for v, a in zip(values, desc)]
 
 
 def form_tuple(values, desc, xmin, cid=0):
@@ -124,17 +136,20 @@ def form_tuple(values, desc, xmin, cid=0):
     desc = make_desc(desc)
     if len(values) != len(desc):
         raise ValueError("one value per column")
-    data, bitmap, infomask, _ = fill_tuple(values, desc)
+    return form_tuple_datums(to_datums(values, desc), desc, xmin, cid)
+
+
+def form_tuple_datums(datums, desc, xmin, cid=0):
+    """form_tuple() from values already turned into datums."""
+    data, bitmap, infomask, _ = fill_tuple(datums, desc)
     hoff = maxalign(SIZEOF_HEAP_TUPLE_HEADER + len(bitmap or b""))
     tup = bytearray(hoff + len(data))
     TUPLE_HEADER.pack_into(tup, 0, xmin, 0, cid, 0, 0, 0,
-                           len(values) & HEAP_NATTS_MASK,
+                           len(datums) & HEAP_NATTS_MASK,
                            infomask | HEAP_XMAX_INVALID, hoff)
     if bitmap:
         tup[SIZEOF_HEAP_TUPLE_HEADER:SIZEOF_HEAP_TUPLE_HEADER + len(bitmap)] = bitmap
     tup[hoff:] = data
-    if len(tup) > TOAST_TUPLE_THRESHOLD:
-        raise ValueError(f"{len(tup)}-byte tuple would be TOASTed")
     return tup
 
 
@@ -152,8 +167,39 @@ def set_ctid(tup, block, offnum):
     struct.pack_into("<HHH", tup, 12, block >> 16, block & 0xFFFF, offnum)
 
 
-def deform_tuple(tup, desc):
-    """heap_deform_tuple(): the column values back from a stored tuple.
+def deform_tuple(tup, desc, detoast=None):
+    """The column values of a stored tuple, decoded. A compressed or
+    out-of-line value goes through detoast(datum), which returns its
+    uncompressed bytes; without one it is left as a Toasted placeholder."""
+    desc = make_desc(desc)
+    values = []
+    for att, datum in zip(desc, deform_datums(tup, desc)):
+        if datum is not None and att.type.len == -1:
+            if varatt.is_external(datum) or varatt.is_4b_c(datum):
+                if detoast is None:
+                    values.append(Toasted(bytes(datum)))
+                    continue
+                datum = varatt.make_4b(detoast(datum))
+            datum = varatt.vardata_any(datum)
+        values.append(None if datum is None else att.type.decode(datum))
+    return values
+
+
+class Toasted(bytes):
+    """A compressed or out-of-line value read without its TOAST relation."""
+
+    def __repr__(self):
+        if varatt.is_external(self):
+            rawsize, extinfo, valueid, relid = varatt.toast_pointer(self)
+            return (f"<TOAST pointer: value {valueid} in relation {relid},"
+                    f" {rawsize - varatt.VARHDRSZ} bytes>")
+        rawsize, method, _ = varatt.compressed_parts(self)
+        return f"<compressed ({'pglz' if method == 0 else 'lz4'}), {rawsize} bytes>"
+
+
+def deform_datums(tup, desc):
+    """heap_deform_tuple(): each column's stored bytes, header included, or
+    None for NULL.
 
     Offsets count from t_hoff, which is MAXALIGNed, so aligning them is the
     same as aligning the address. A varlena column may or may not have been
@@ -175,12 +221,12 @@ def deform_tuple(tup, desc):
             continue
         if att.type.len > 0:
             off = align(off, ALIGN[att.type.align])
-            values.append(att.type.decode(data[off:off + att.type.len]))
+            values.append(data[off:off + att.type.len])
             off += att.type.len
             continue
         if data[off] == 0:                        # a pad byte: align
             off = align(off, ALIGN[att.type.align])
-        datum = data[off:]
-        values.append(att.type.decode(varatt.vardata_any(datum)))
-        off += varatt.varsize_any(datum)
+        size = varatt.varsize_any(data[off:])
+        values.append(data[off:off + size])
+        off += size
     return values

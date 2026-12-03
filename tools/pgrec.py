@@ -42,12 +42,14 @@ def raw_pages(rel, fork="main"):
 
 
 def columns(rel):
-    """The table's columns as tinypg describes them: name, type, attstorage."""
-    rows = value(f"SELECT attname, typname, attstorage FROM pg_attribute "
+    """The table's columns as tinypg describes them: name, type, attstorage
+    and attcompression (empty for the default)."""
+    rows = value(f"SELECT attname, typname, attstorage, attcompression FROM pg_attribute "
                  f"JOIN pg_type ON pg_type.oid = atttypid "
                  f"WHERE attrelid = '{rel}'::regclass AND attnum > 0 "
                  f"ORDER BY attnum;")
-    return [dict(zip(("name", "type", "storage"), r.split("|"))) for r in rows.splitlines()]
+    return [dict(zip(("name", "type", "storage", "compression"), r.split("|")))
+            for r in rows.splitlines()]
 
 
 class Out:

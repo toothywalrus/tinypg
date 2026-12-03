@@ -18,6 +18,7 @@ The code as it stands at the end of lesson N is the tag `lesson-NN`:
 |---|---|---|
 | `lesson-01` | A table is a file of 8 KB pages | heap pages, line pointers, heap tuple headers, a table file |
 | `lesson-02` | Inside a tuple: alignment, nulls and varlena | data types with pg_type's length and alignment, the null bitmap, 1-byte and 4-byte varlena headers |
+| `lesson-03` | TOAST: values too big for a page | pglz compression, compressed and external varlenas, a TOAST relation of chunks, the toaster's rounds; LZ4 decompression |
 
 ```sh
 git checkout lesson-01
@@ -37,12 +38,20 @@ python3 -m tinypg trace tests/fixtures/pg19_fruit.json
 python3 -m tinypg inspect path/to/table/file --types int,text
 python3 -m tinypg compare tests/fixtures/pg19_layout.json
 python3 -m tinypg trace-layout tests/fixtures/pg19_layout.json ib bi nulls:2
+python3 -m tinypg compare tests/fixtures/pg19_toast.json
+python3 -m tinypg trace-toast tests/fixtures/pg19_toast.json docs:8 pair:1
+python3 -m tinypg inspect path/to/table/file --types int,text --toast path/to/toast/file
 ```
 
 `inspect` reads any heap file whose column types tinypg knows (`bool`,
 `int2`, `int4`, `int8`, `float4`, `float8`, `oid`, `date`, `timestamp`,
 `uuid`, `text`, `varchar`, `bytea`), including a real PostgreSQL table file
-(`SELECT pg_relation_filepath('t')`, after a `CHECKPOINT`).
+(`SELECT pg_relation_filepath('t')`, after a `CHECKPOINT`). With `--toast`
+and the file of the table's TOAST relation, it reads out-of-line values too.
+
+tinypg compresses with pglz only. PostgreSQL 19 built with LZ4 uses LZ4 by
+default (`default_toast_compression`); tinypg reads such values but cannot
+write them, so `compare` checks LZ4 tables by reading the server's pages.
 
 ## Layout
 
@@ -51,8 +60,13 @@ python3 -m tinypg trace-layout tests/fixtures/pg19_layout.json ib bi nulls:2
 - `tinypg/varatt.py`: varlena length headers (`varatt.h`)
 - `tinypg/heaptuple.py`: heap tuples (`htup_details.h`, `heaptuple.c`)
 - `tinypg/heapfile.py`: a table as a file of pages (`heapam.c`, `hio.c`)
-- `tinypg/cli.py`: `inspect`, `trace`, `compare`
+- `tinypg/pglz.py`: pglz compression (`pg_lzcompress.c`)
+- `tinypg/lz4.py`: LZ4 block decompression (liblz4's format)
+- `tinypg/toast.py`: TOAST (`heaptoast.c`, `toast_helper.c`,
+  `toast_internals.c`, `toast_compression.c`, `detoast.c`)
+- `tinypg/cli.py`: `inspect`, `trace`, `compare`, `trace-layout`, `trace-toast`
 - `tools/record_pg19.py`: records lesson 1's fixture (and the lesson's
   outputs) from a running PostgreSQL 19 server with `pageinspect`
 - `tools/record_tuple_layout.py`: the same for lesson 2
+- `tools/record_toast.py`: the same for lesson 3
 - `tools/pgrec.py`: what the recorders share

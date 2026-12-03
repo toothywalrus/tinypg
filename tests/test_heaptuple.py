@@ -53,11 +53,6 @@ class HeapTupleTest(unittest.TestCase):
         tup = form_tuple([1, "x" * 200], TYPES, xmin=1)
         self.assertEqual(bytes(tup[28:32]).hex(), (204 << 2).to_bytes(4, "little").hex())
 
-    def test_toast_threshold(self):
-        form_tuple([1, "x" * 2000], TYPES, xmin=1)
-        with self.assertRaises(ValueError):
-            form_tuple([1, "x" * 2010], TYPES, xmin=1)
-
     def test_max_heap_tuples_per_page(self):
         self.assertEqual(MAX_HEAP_TUPLES_PER_PAGE, 291)
 

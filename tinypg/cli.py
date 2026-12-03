@@ -1,4 +1,4 @@
-"""python3 -m tinypg inspect | trace | compare | trace-layout
+"""python3 -m tinypg inspect | trace | compare | trace-layout | trace-toast
 
 inspect       print the pages of a table file, tinypg's or PostgreSQL's
 trace         replay recorded INSERTs, print each page state as JSON (the
@@ -6,30 +6,41 @@ trace         replay recorded INSERTs, print each page state as JSON (the
 compare       replay recorded INSERTs, compare tinypg's pages with PostgreSQL's
 trace-layout  how each column of recorded rows is placed in the tuple, as
               JSON (lesson 2's figure)
+trace-toast   what the toaster does to recorded rows, step by step, as JSON
+              (lesson 3's figure)
 """
 
 import argparse
+import base64
+import hashlib
 import json
 import os
-import sys
 import tempfile
 
 from .heapfile import HeapFile
-from .heaptuple import (SIZEOF_HEAP_TUPLE_HEADER, deform_tuple, fill_tuple,
-                        make_desc, read_header)
+from .heaptuple import (SIZEOF_HEAP_TUPLE_HEADER, Toasted, deform_tuple, fill_tuple,
+                        make_desc, read_header, to_datums)
 from .page import BLCKSZ, Page, SIZE_OF_ITEM_ID, SIZE_OF_PAGE_HEADER, maxalign
+from .toast import TOAST_DESC, ToastRel, detoast
 from .types import ALIGN, coerce, literal
+from . import varatt
 
 
 def lsn_text(lsn):
     return f"{lsn >> 32:X}/{lsn & 0xFFFFFFFF:08X}"
 
 
+def value_text(v):
+    if isinstance(v, str) and len(v) > 40:     # long text: its start and length
+        return literal(v[:16] + "...") + f" ({len(v)} chars)"
+    return repr(v) if isinstance(v, Toasted) else literal(v)
+
+
 def row_text(values):
-    return "(" + ", ".join(literal(v) for v in values) + ")"
+    return "(" + ", ".join(value_text(v) for v in values) + ")"
 
 
-def page_state(page, desc):
+def page_state(page, desc, detoast_fn=None):
     """One page as plain data: header fields and every item."""
     h = page.header()
     items = []
@@ -38,7 +49,7 @@ def page_state(page, desc):
         tup = page.get_item(offnum)
         items.append({"lp": offnum, "off": lp.off, "flags": lp.flags,
                       "len": lp.len, **read_header(tup),
-                      "values": deform_tuple(tup, desc)})
+                      "values": deform_tuple(tup, desc, detoast_fn)})
     return {"lsn": h.lsn, "checksum": h.checksum, "flags": h.flags,
             "lower": h.lower, "upper": h.upper, "special": h.special,
             "pagesize_version": h.pagesize_version,
@@ -49,10 +60,15 @@ def cmd_inspect(args):
     types = args.types.split(",")
     with open(args.file, "rb") as f:
         raw = f.read()
+    detoast_fn = None
+    if args.toast:              # read out-of-line values from this TOAST file
+        toast = ToastRel(HeapFile(args.toast, TOAST_DESC), None, None)
+        detoast_fn = lambda datum: detoast(datum, toast)  # noqa: E731
     for blkno in range(len(raw) // BLCKSZ):
         if args.block is not None and blkno != args.block:
             continue
-        s = page_state(Page(raw[blkno * BLCKSZ:(blkno + 1) * BLCKSZ]), make_desc(types))
+        s = page_state(Page(raw[blkno * BLCKSZ:(blkno + 1) * BLCKSZ]), make_desc(types),
+                       detoast_fn)
         print(f"block {blkno}: lsn {lsn_text(s['lsn'])} checksum {s['checksum']}"
               f" flags {s['flags']} lower {s['lower']} upper {s['upper']}"
               f" special {s['special']} pagesize_version {s['pagesize_version']}"
@@ -75,13 +91,51 @@ def fixture_tables(fixture):
     return [(fixture["table"], fixture)]
 
 
-def replay(fixture, path, on_insert=None):
-    """Run one table's recorded INSERTs through tinypg, with the server's xids."""
-    table = HeapFile(path, fixture.get("columns") or fixture["types"])
+# The vocabulary of the "words" recipe (lesson 3's text that compresses
+# like prose: repeated words, no long repeats).
+WORDS = ["the", "page", "tuple", "header", "varlena", "chunk", "toast", "pointer",
+         "compress", "value", "table", "index", "heap", "line", "offset", "block",
+         "free", "space", "map", "log"]
+
+
+def fixture_value(v):
+    """A recorded value; long ones are recipes, built as the recording
+    script's SQL builds them (tools/record_toast.py)."""
+    if not isinstance(v, dict):
+        return v
+    kind, args = next(iter(v.items()))
+    if kind == "repeat":
+        return args[0] * args[1]
+    if kind == "sha256_base64":
+        return "".join(base64.b64encode(hashlib.sha256(str(i).encode()).digest()).decode()
+                       for i in range(args[0], args[1] + 1))
+    if kind == "words":
+        return " ".join(WORDS[(i * i * 31 + i * 7) % len(WORDS)] for i in range(1, args + 1))
+    raise ValueError(f"unknown recipe {kind}")
+
+
+def replay(fixture, path, on_insert=None, trace_row=None):
+    """Run one table's recorded INSERTs through tinypg, with the server's
+    xids and, for its TOAST relation, the server's value OIDs.
+    trace_row: (n, callback) passes callback to the toaster for row n."""
+    toast = None
+    if fixture.get("toast", {}).get("relid"):
+        oids = iter([o for ins in fixture["inserts"] for o in ins.get("toast_oids", [])])
+        toast = ToastRel(HeapFile(path + "_toast", TOAST_DESC), fixture["toast"]["relid"],
+                         lambda: next(oids))
+    cols = fixture.get("columns") or fixture["types"]
+    if "default_toast_compression" in fixture:
+        # attcompression "" means: default_toast_compression, at INSERT time
+        default = {"pglz": "p", "lz4": "l"}[fixture["default_toast_compression"]]
+        cols = [{**c, "compression": c["compression"] or default} for c in cols]
+    table = HeapFile(path, cols, toast)
+    n = 0
     for ins in fixture["inserts"]:
         for row in ins["rows"]:
-            row = [coerce(a.type.name, v) for a, v in zip(table.desc, row)]
-            tid = table.insert(row, xid=ins["xid"])
+            n += 1
+            row = [coerce(a.type.name, fixture_value(v)) for a, v in zip(table.desc, row)]
+            trace = trace_row[1] if trace_row and trace_row[0] == n else None
+            tid = table.insert(row, xid=ins["xid"], trace=trace)
             if on_insert:
                 on_insert(table, tid, row, ins)
     return table
@@ -173,24 +227,73 @@ def cmd_compare(args):
     for name, tf in fixture_tables(fixture):
         if args.table and name not in args.table.split(","):
             continue
-        with tempfile.TemporaryDirectory() as d:
-            table = replay(tf, os.path.join(d, "t"))
-            mine = [table.read_page(b) for b in range(table.nblocks())]
-        theirs = [Page(bytes.fromhex(h)) for h in tf["pages"]]
         rows = sum(len(i["rows"]) for i in tf["inserts"])
         cols = ", ".join(f"{a.name} {a.type.name}"
                          + (" STORAGE PLAIN" if a.storage != a.type.storage == "x" else "")
-                         for a in table.desc)
+                         for a in make_desc(tf.get("columns") or tf["types"]))
         head = f"{name} ({cols}): " if "tables" in fixture else ""
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                table = replay(tf, os.path.join(d, "t"))
+            except NotImplementedError as e:
+                print(f"{head}{len(tf['inserts'])} INSERTs, {rows} rows; tinypg cannot"
+                      f" write them ({e}), so it reads PostgreSQL's pages instead")
+                read_back(tf, d)
+                continue
+            mine = [table.read_page(b) for b in range(table.nblocks())]
+            tmine = ([table.toast.heap.read_page(b) for b in range(table.toast.heap.nblocks())]
+                     if table.toast else [])
+        theirs = [Page(bytes.fromhex(h)) for h in tf["pages"]]
         print(f"{head}{len(tf['inserts'])} INSERTs, {rows} rows; PostgreSQL wrote"
               f" {len(theirs)} pages, tinypg {len(mine)}")
         compare_pages(theirs, mine)
+        if table.toast:
+            ttheirs = [Page(bytes.fromhex(h)) for h in tf["toast"]["pages"]]
+            print(f"  its TOAST relation: PostgreSQL wrote {len(ttheirs)} pages,"
+                  f" tinypg {len(tmine)}")
+            compare_pages(ttheirs, tmine, "  toast block")
+
+
+def read_back(tf, d):
+    """Decode a recorded table's pages, TOAST relation included, and check
+    every row against the values that were inserted."""
+    def write(path, pages):
+        with open(path, "wb") as f:
+            f.write(b"".join(bytes.fromhex(h) for h in pages))
+        return path
+    toast = ToastRel(HeapFile(write(os.path.join(d, "pg_toast"), tf["toast"]["pages"]),
+                              TOAST_DESC), None, None)
+    table = HeapFile(write(os.path.join(d, "pg"), tf["pages"]), tf["columns"], toast)
+    expected = [[coerce(a.type.name, fixture_value(v)) for a, v in zip(table.desc, row)]
+                for ins in tf["inserts"] for row in ins["rows"]]
+    got = [values for _, _, values in table.scan()]
+    for row, (tid, _, datums) in zip(got, table.scan_datums()):
+        forms = ", ".join(f"{a.name} {datum_form(dt)}" for a, dt in zip(table.desc, datums)
+                          if a.type.len == -1)
+        print(f"  {tid}: {row_text(row)}; {forms}")
+    same = sum(g == e for g, e in zip(got, expected))
+    print(f"  {same} of {len(expected)} rows read back equal to the values inserted")
+
+
+def datum_form(datum):
+    """How a stored column is held, in words."""
+    if datum is None:
+        return "NULL"
+    if len(datum) and varatt.is_external(datum):
+        rawsize, extinfo, valueid, _ = varatt.toast_pointer(datum)
+        how = ("compressed" if (extinfo & varatt.VARLENA_EXTSIZE_MASK) < rawsize - varatt.VARHDRSZ
+               else "uncompressed")
+        return f"is a TOAST pointer to value {valueid} ({how})"
+    if len(datum) > 4 and varatt.is_4b_c(datum):
+        _, method, stored = varatt.compressed_parts(datum)
+        return f"is {'pglz' if method == 0 else 'lz4'}-compressed inline ({len(stored)} bytes)"
+    return f"is inline ({len(datum)} bytes)"
 
 
 def layout_frames(name, desc, row, pg_len):
     """Frames for one row: the header, then one frame per column as
     fill_val() places it, with the padding in front of it."""
-    data, bitmap, infomask, placed = fill_tuple(row, desc)
+    data, bitmap, infomask, placed = fill_tuple(to_datums(row, desc), desc)
     hoff = maxalign(SIZEOF_HEAP_TUPLE_HEADER + len(bitmap or b""))
     cols = ", ".join(f"{a.name} {a.type.name}" for a in desc)
     title = f"{name} ({cols}): {row_text(row)}"
@@ -258,6 +361,92 @@ def cmd_trace_layout(args):
     print("]}")
 
 
+def toast_frames(name, tf, n):
+    """Frames for row n of a recorded table: each step the toaster takes."""
+    from .toast import TOAST_MAX_CHUNK_SIZE, TOAST_TUPLE_THRESHOLD
+    frames, chunks = [], []
+    toastname = tf["toast"]["name"]
+    desc = make_desc(tf["columns"])
+    row = [r for ins in tf["inserts"] for r in ins["rows"]][n - 1]
+    row = [coerce(a.type.name, fixture_value(v)) for a, v in zip(desc, row)]
+    title = f"{name}: {row_text(row)}"
+
+    def attrs(datums):
+        out = []
+        for att, value, d in zip(desc, row, datums):
+            a = {"name": att.name, "size": len(d), "form": "fixed"}
+            if att.type.len == -1:
+                a["raw"] = len(value.encode()) + varatt.VARHDRSZ
+                a["form"] = ("external" if varatt.is_external(d) else "compressed"
+                             if varatt.is_4b_c(d) else "plain")
+            out.append(a)
+        return out
+
+    def on_step(event, i, datums, data_size, max_data):
+        hoff = maxalign(SIZEOF_HEAP_TUPLE_HEADER)
+        new = []
+        length = hoff + data_size
+        a = attrs(datums)
+        att = desc[i].name if i is not None else None
+        fits = "under" if length <= TOAST_TUPLE_THRESHOLD else "still over"
+        if event == "start":
+            cap = (f"{title}. Formed as is, the tuple would be {length} bytes, more"
+                   f" than TOAST_TUPLE_THRESHOLD ({TOAST_TUPLE_THRESHOLD}). The toaster"
+                   f" must bring its data down to {max_data} bytes or less: the target,"
+                   f" {TOAST_TUPLE_THRESHOLD}, less the {hoff}-byte header.")
+        elif event == "compressed":
+            cap = (f"The biggest value, {att} ({a[i]['raw']} bytes with its header),"
+                   f" compresses with pglz to"
+                   f" {a[i]['size']} bytes, 8 of them header. The tuple is now {length}"
+                   f" bytes, {fits} the target.")
+        elif event == "incompressible":
+            cap = (f"pglz cannot shrink {att} ({a[i]['size']} bytes) enough: it stays as it"
+                   f" is, marked incompressible. The tuple is {fits} the target.")
+        else:
+            rawsize, extinfo, valueid, _ = varatt.toast_pointer(datums[i])
+            stored = extinfo & varatt.VARLENA_EXTSIZE_MASK
+            new = [{"id": valueid, "seq": k, "len": min(TOAST_MAX_CHUNK_SIZE,
+                                                       stored - k * TOAST_MAX_CHUNK_SIZE)}
+                   for k in range(-(-stored // TOAST_MAX_CHUNK_SIZE))]
+            chunks.extend(new)
+            what = "its compressed bytes" if stored < rawsize - varatt.VARHDRSZ else "its bytes"
+            why = {"external-at-once": f"{att} is still bigger than {max_data} bytes on its"
+                                       f" own, so it moves out of line at once",
+                   "external": f"Nothing is left to compress, so the biggest value still"
+                               f" inline, {att}, moves out of line",
+                   "external-main": f"{att} (STORAGE MAIN) moves out of line"}[event]
+            cap = (f"{why}: {what} ({stored} bytes) go into {toastname} as"
+                   f" {len(new)} chunk{'s' if len(new) > 1 else ''} of at most"
+                   f" {TOAST_MAX_CHUNK_SIZE} bytes, chunk_id {valueid}. The tuple keeps an"
+                   f" 18-byte TOAST pointer and is now {length} bytes.")
+        frames.append({"title": title, "event": event, "on": i, "attrs": a, "len": length,
+                       "threshold": TOAST_TUPLE_THRESHOLD,
+                       "chunks": [dict(c, new=c in new) for c in chunks],
+                       "toast": toastname, "pg": None, "caption": cap})
+
+    with tempfile.TemporaryDirectory() as d:
+        table = replay(tf, os.path.join(d, "t"), trace_row=(n, on_step))
+        tid = [t for t, _, _ in table.scan()][n - 1]
+        mine = table.read_page(tid[0]).item_id(tid[1]).len
+    theirs = Page(bytes.fromhex(tf["pages"][tid[0]])).item_id(tid[1]).len
+    frames[-1]["pg"] = {"lp_len": theirs, "tinypg": mine}
+    frames[-1]["caption"] += f" Stored: {mine} bytes; PostgreSQL 19.0's lp_len: {theirs}."
+    return frames
+
+
+def cmd_trace_toast(args):
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+    frames = []
+    for spec in args.rows:
+        name, _, n = spec.partition(":")
+        frames += toast_frames(name, fixture["tables"][name], int(n or 1))
+    head = {"source": "python3 -m tinypg trace-toast " + args.fixture + " " + " ".join(args.rows)}
+    print(json.dumps(head)[:-1] + ', "frames": [')
+    print(",\n".join(json.dumps(f) for f in frames))
+    print("]}")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="python3 -m tinypg")
     sub = p.add_subparsers(required=True)
@@ -266,6 +455,8 @@ def main(argv=None):
     s.add_argument("--types", default="int,text", help="column types, e.g. int,text")
     s.add_argument("--block", type=int)
     s.add_argument("--limit", type=int, default=10, help="items to print per page")
+    s.add_argument("--toast", help="the table's TOAST relation file, to read"
+                   " out-of-line values")
     s.set_defaults(run=cmd_inspect)
     s = sub.add_parser("trace", help="page state after each recorded INSERT, as JSON")
     s.add_argument("fixture")
@@ -279,5 +470,9 @@ def main(argv=None):
     s.add_argument("fixture")
     s.add_argument("rows", nargs="+", help="TABLE or TABLE:N, the Nth row inserted")
     s.set_defaults(run=cmd_trace_layout)
+    s = sub.add_parser("trace-toast", help="the toaster's steps for a row, as JSON")
+    s.add_argument("fixture")
+    s.add_argument("rows", nargs="+", help="TABLE or TABLE:N, the Nth row inserted")
+    s.set_defaults(run=cmd_trace_toast)
     args = p.parse_args(argv)
     args.run(args)
