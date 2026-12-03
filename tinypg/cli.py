@@ -1,9 +1,11 @@
-"""python3 -m tinypg inspect | trace | compare
+"""python3 -m tinypg inspect | trace | compare | trace-layout
 
-inspect  print the pages of a table file, tinypg's or PostgreSQL's
-trace    replay recorded INSERTs, print each page state as JSON (the
-         step-through figure in the lesson is drawn from this)
-compare  replay recorded INSERTs, compare tinypg's pages with PostgreSQL's
+inspect       print the pages of a table file, tinypg's or PostgreSQL's
+trace         replay recorded INSERTs, print each page state as JSON (the
+              step-through figure in lesson 1 is drawn from this)
+compare       replay recorded INSERTs, compare tinypg's pages with PostgreSQL's
+trace-layout  how each column of recorded rows is placed in the tuple, as
+              JSON (lesson 2's figure)
 """
 
 import argparse
@@ -13,8 +15,10 @@ import sys
 import tempfile
 
 from .heapfile import HeapFile
-from .heaptuple import decode_columns, read_header
-from .page import BLCKSZ, Page, SIZE_OF_ITEM_ID, SIZE_OF_PAGE_HEADER
+from .heaptuple import (SIZEOF_HEAP_TUPLE_HEADER, deform_tuple, fill_tuple,
+                        make_desc, read_header)
+from .page import BLCKSZ, Page, SIZE_OF_ITEM_ID, SIZE_OF_PAGE_HEADER, maxalign
+from .types import ALIGN, coerce, literal
 
 
 def lsn_text(lsn):
@@ -22,10 +26,10 @@ def lsn_text(lsn):
 
 
 def row_text(values):
-    return "(" + ", ".join("NULL" if v is None else repr(v) for v in values) + ")"
+    return "(" + ", ".join(literal(v) for v in values) + ")"
 
 
-def page_state(page, types):
+def page_state(page, desc):
     """One page as plain data: header fields and every item."""
     h = page.header()
     items = []
@@ -34,7 +38,7 @@ def page_state(page, types):
         tup = page.get_item(offnum)
         items.append({"lp": offnum, "off": lp.off, "flags": lp.flags,
                       "len": lp.len, **read_header(tup),
-                      "values": decode_columns(tup, types)})
+                      "values": deform_tuple(tup, desc)})
     return {"lsn": h.lsn, "checksum": h.checksum, "flags": h.flags,
             "lower": h.lower, "upper": h.upper, "special": h.special,
             "pagesize_version": h.pagesize_version,
@@ -48,7 +52,7 @@ def cmd_inspect(args):
     for blkno in range(len(raw) // BLCKSZ):
         if args.block is not None and blkno != args.block:
             continue
-        s = page_state(Page(raw[blkno * BLCKSZ:(blkno + 1) * BLCKSZ]), types)
+        s = page_state(Page(raw[blkno * BLCKSZ:(blkno + 1) * BLCKSZ]), make_desc(types))
         print(f"block {blkno}: lsn {lsn_text(s['lsn'])} checksum {s['checksum']}"
               f" flags {s['flags']} lower {s['lower']} upper {s['upper']}"
               f" special {s['special']} pagesize_version {s['pagesize_version']}"
@@ -63,11 +67,20 @@ def cmd_inspect(args):
             print(f"... {len(s['items']) - args.limit} more")
 
 
+def fixture_tables(fixture):
+    """(name, table fixture) pairs: lesson 1's fixture is one table, later
+    ones have several under "tables"."""
+    if "tables" in fixture:
+        return list(fixture["tables"].items())
+    return [(fixture["table"], fixture)]
+
+
 def replay(fixture, path, on_insert=None):
-    """Run the fixture's INSERTs through tinypg, with the server's xids."""
-    table = HeapFile(path, fixture["types"])
+    """Run one table's recorded INSERTs through tinypg, with the server's xids."""
+    table = HeapFile(path, fixture.get("columns") or fixture["types"])
     for ins in fixture["inserts"]:
         for row in ins["rows"]:
+            row = [coerce(a.type.name, v) for a, v in zip(table.desc, row)]
             tid = table.insert(row, xid=ins["xid"])
             if on_insert:
                 on_insert(table, tid, row, ins)
@@ -81,7 +94,7 @@ def cmd_trace(args):
     frames = []
 
     def record(table, tid, row, ins):
-        s = page_state(table.read_page(tid[0]), table.types)
+        s = page_state(table.read_page(tid[0]), table.desc)
         new = s["items"][tid[1] - 1]
         frames.append({
             "caption": (f"INSERT {row_text(row)}, xid {ins['xid']}: line pointer"
@@ -136,19 +149,14 @@ def region(off, page):
     return "free space", off, off + 1
 
 
-def cmd_compare(args):
-    with open(args.fixture) as f:
-        fixture = json.load(f)
-    with tempfile.TemporaryDirectory() as d:
-        table = replay(fixture, os.path.join(d, "t"))
-        mine = [table.read_page(b) for b in range(table.nblocks())]
-    theirs = [Page(bytes.fromhex(h)) for h in fixture["pages"]]
-    rows = sum(len(i["rows"]) for i in fixture["inserts"])
-    print(f"{len(fixture['inserts'])} INSERTs, {rows} rows; PostgreSQL wrote"
-          f" {len(theirs)} pages, tinypg {len(mine)}")
+def compare_pages(theirs, mine, label="block"):
+    """Byte-by-byte, page by page; print a line per page and per region
+    that differs. Returns the number of differing bytes."""
+    total = 0
     for blkno, (pg, tiny) in enumerate(zip(theirs, mine)):
         differ = [i for i in range(BLCKSZ) if pg.data[i] != tiny.data[i]]
-        print(f"block {blkno}: {pg.max_offset()} tuples,"
+        total += len(differ)
+        print(f"{label} {blkno}: {pg.max_offset()} tuples,"
               f" {BLCKSZ - len(differ)} of {BLCKSZ} bytes identical")
         regions = {}
         for i in differ:
@@ -156,6 +164,98 @@ def cmd_compare(args):
         for (name, lo, hi), offs in regions.items():
             print(f"  {name} (bytes {lo}-{hi - 1}): postgres {pg.data[lo:hi].hex()},"
                   f" tinypg {tiny.data[lo:hi].hex()}; {len(offs)} bytes differ")
+    return total
+
+
+def cmd_compare(args):
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+    for name, tf in fixture_tables(fixture):
+        if args.table and name not in args.table.split(","):
+            continue
+        with tempfile.TemporaryDirectory() as d:
+            table = replay(tf, os.path.join(d, "t"))
+            mine = [table.read_page(b) for b in range(table.nblocks())]
+        theirs = [Page(bytes.fromhex(h)) for h in tf["pages"]]
+        rows = sum(len(i["rows"]) for i in tf["inserts"])
+        cols = ", ".join(f"{a.name} {a.type.name}"
+                         + (" STORAGE PLAIN" if a.storage != a.type.storage == "x" else "")
+                         for a in table.desc)
+        head = f"{name} ({cols}): " if "tables" in fixture else ""
+        print(f"{head}{len(tf['inserts'])} INSERTs, {rows} rows; PostgreSQL wrote"
+              f" {len(theirs)} pages, tinypg {len(mine)}")
+        compare_pages(theirs, mine)
+
+
+def layout_frames(name, desc, row, pg_len):
+    """Frames for one row: the header, then one frame per column as
+    fill_val() places it, with the padding in front of it."""
+    data, bitmap, infomask, placed = fill_tuple(row, desc)
+    hoff = maxalign(SIZEOF_HEAP_TUPLE_HEADER + len(bitmap or b""))
+    cols = ", ".join(f"{a.name} {a.type.name}" for a in desc)
+    title = f"{name} ({cols}): {row_text(row)}"
+    segs = [{"lo": 0, "hi": SIZEOF_HEAP_TUPLE_HEADER, "kind": "header", "label": "header"}]
+    if bitmap:
+        segs.append({"lo": SIZEOF_HEAP_TUPLE_HEADER,
+                     "hi": SIZEOF_HEAP_TUPLE_HEADER + len(bitmap), "kind": "bitmap",
+                     "label": "nulls " + "".join("1" if v is not None else "0" for v in row)})
+    if segs[-1]["hi"] < hoff:
+        segs.append({"lo": segs[-1]["hi"], "hi": hoff, "kind": "pad", "label": "pad"})
+    frames = [{"title": title, "segments": [dict(s) for s in segs], "len": hoff,
+               "on": None, "pg": None,
+               "caption": (f"{title}. The 23-byte header"
+                           + (f", a {len(bitmap)}-byte null bitmap" if bitmap else "")
+                           + f"; t_hoff = MAXALIGN({SIZEOF_HEAP_TUPLE_HEADER}"
+                           + (f" + {len(bitmap)}" if bitmap else "")
+                           + f") = {hoff}, so the data starts at byte {hoff}.")}]
+    for att, value, p in zip(desc, row, placed):
+        if p is None:
+            frames.append({"title": title, "segments": [dict(s) for s in segs],
+                           "len": segs[-1]["hi"], "on": None, "pg": None,
+                           "caption": f"{att.name} {att.type.name} is NULL: a 0 bit"
+                                      f" in the bitmap and no bytes at all."})
+            continue
+        pad_from, start, end, form = (x + hoff if isinstance(x, int) else x for x in p)
+        if start > pad_from:
+            segs.append({"lo": pad_from, "hi": start, "kind": "pad", "label": "pad"})
+        segs.append({"lo": start, "hi": end, "kind": "col", "label": att.name,
+                     "sub": f"{att.type.name} {end - start} B"})
+        why = {"fixed": f"typalign {att.type.align}: starts at a multiple of"
+                        f" {ALIGN[att.type.align]}",
+               "1b-converted": "short varlena: a 1-byte header, no alignment",
+               "1b": "short varlena: a 1-byte header, no alignment",
+               "4b": f"4-byte varlena header, aligned to {ALIGN[att.type.align]}"}[form]
+        padding = f", after {start - pad_from} bytes of padding" if start > pad_from else ""
+        where = f"byte {start}" if end - start == 1 else f"bytes {start}-{end - 1}"
+        frames.append({"title": title, "segments": [dict(s) for s in segs], "len": end,
+                       "on": len(segs) - 1, "pg": None,
+                       "caption": f"{att.name} {att.type.name} = {literal(value)}:"
+                                  f" {where} ({why}){padding}."})
+    total = hoff + len(data)
+    frames[-1]["pg"] = {"lp_len": pg_len, "tinypg": total}
+    frames[-1]["caption"] += (f" The tuple is {total} bytes; on the page it takes"
+                              f" MAXALIGN({total}) = {maxalign(total)}.")
+    return frames
+
+
+def cmd_trace_layout(args):
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+    frames = []
+    for spec in args.rows:
+        name, _, n = spec.partition(":")
+        tf = fixture["tables"][name]
+        desc = make_desc(tf["columns"])
+        row = [r for ins in tf["inserts"] for r in ins["rows"]][int(n or 1) - 1]
+        row = [coerce(a.type.name, v) for a, v in zip(desc, row)]
+        page = Page(bytes.fromhex(tf["pages"][0]))
+        pg_len = page.item_id(int(n or 1)).len
+        frames += layout_frames(name, desc, row, pg_len)
+    head = {"source": "python3 -m tinypg trace-layout " + args.fixture + " " + " ".join(args.rows),
+            "maxlen": max(f["len"] for f in frames)}
+    print(json.dumps(head)[:-1] + ', "frames": [')
+    print(",\n".join(json.dumps(f) for f in frames))
+    print("]}")
 
 
 def main(argv=None):
@@ -173,6 +273,11 @@ def main(argv=None):
     s.set_defaults(run=cmd_trace)
     s = sub.add_parser("compare", help="tinypg's pages against PostgreSQL's")
     s.add_argument("fixture")
+    s.add_argument("--table", help="only these tables (comma-separated)")
     s.set_defaults(run=cmd_compare)
+    s = sub.add_parser("trace-layout", help="where each column of a row goes, as JSON")
+    s.add_argument("fixture")
+    s.add_argument("rows", nargs="+", help="TABLE or TABLE:N, the Nth row inserted")
+    s.set_defaults(run=cmd_trace_layout)
     args = p.parse_args(argv)
     args.run(args)

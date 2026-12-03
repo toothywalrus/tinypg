@@ -8,15 +8,20 @@ yet. Each of those is a later lesson.
 
 import os
 
-from .heaptuple import (MAX_HEAP_TUPLES_PER_PAGE, decode_columns, form_tuple,
-                        read_header, set_ctid)
+from .heaptuple import (MAX_HEAP_TUPLES_PER_PAGE, deform_tuple, form_tuple,
+                        make_desc, read_header, set_ctid)
 from .page import BLCKSZ, Page, PageFull
 
 
 class HeapFile:
     def __init__(self, path, types):
         self.path = path
-        self.types = list(types)
+        self.desc = make_desc(types)
+        # An INSERT forms its tuple from the plan's output row, whose
+        # descriptor takes attstorage from pg_type rather than from the
+        # column, so even a STORAGE PLAIN column gets 1-byte headers (the
+        # comment above ATT_IS_PACKABLE in heaptuple.c gives this example).
+        self.insert_desc = [a._replace(storage=a.type.storage) for a in self.desc]
         if not os.path.exists(path):
             open(path, "wb").close()          # CREATE TABLE: an empty file
 
@@ -39,7 +44,7 @@ class HeapFile:
         Like PostgreSQL with no free space map to ask, try the last page
         and add a new one when the row does not fit there.
         """
-        tup = form_tuple(values, self.types, xmin=xid, cid=cid)
+        tup = form_tuple(values, self.insert_desc, xmin=xid, cid=cid)
         offnum = None
         if self.nblocks() > 0:
             blkno = self.nblocks() - 1
@@ -67,7 +72,7 @@ class HeapFile:
         blkno, offnum = tid
         if not 0 <= blkno < self.nblocks():
             raise IndexError(f"no block {blkno}")
-        return decode_columns(self.read_page(blkno).get_item(offnum), self.types)
+        return deform_tuple(self.read_page(blkno).get_item(offnum), self.desc)
 
     def scan(self):
         """Every (ctid, header, values), in physical order."""
@@ -75,4 +80,4 @@ class HeapFile:
             page = self.read_page(blkno)
             for offnum in range(1, page.max_offset() + 1):
                 tup = page.get_item(offnum)
-                yield (blkno, offnum), read_header(tup), decode_columns(tup, self.types)
+                yield (blkno, offnum), read_header(tup), deform_tuple(tup, self.desc)

@@ -2,7 +2,7 @@ import unittest
 
 from tinypg.heaptuple import (HEAP_HASNULL, HEAP_HASVARWIDTH, HEAP_XMAX_INVALID,
                               MAX_HEAP_TUPLES_PER_PAGE, SIZEOF_HEAP_TUPLE_HEADER,
-                              decode_columns, form_tuple, read_header, set_ctid)
+                              deform_tuple, form_tuple, read_header, set_ctid)
 
 TYPES = ["int", "text"]
 
@@ -35,7 +35,7 @@ class HeapTupleTest(unittest.TestCase):
         tup = form_tuple([5, None], TYPES, xmin=726)
         self.assertEqual(tup[23], 0b01)            # column 1 present, 2 null
         self.assertEqual(read_header(tup)["hoff"], 24)
-        self.assertEqual(decode_columns(tup, TYPES), [5, None])
+        self.assertEqual(deform_tuple(tup, TYPES), [5, None])
         nine = form_tuple([None] + [1] * 8, ["int"] * 9, xmin=1)
         self.assertEqual(read_header(nine)["hoff"], 32)   # 23 + 2 bitmap bytes -> 32
 
@@ -47,7 +47,7 @@ class HeapTupleTest(unittest.TestCase):
     def test_round_trip(self):
         for row in ([1, "apple"], [-7, ""], [0, "é" * 50], [2**31 - 1, "x" * 300],
                     [None, "y"], [None, None]):
-            self.assertEqual(decode_columns(form_tuple(row, TYPES, xmin=1), TYPES), row)
+            self.assertEqual(deform_tuple(form_tuple(row, TYPES, xmin=1), TYPES), row)
 
     def test_long_text_gets_a_4_byte_header(self):
         tup = form_tuple([1, "x" * 200], TYPES, xmin=1)
