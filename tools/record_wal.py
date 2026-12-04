@@ -5,9 +5,9 @@
 
 Needs psql, a superuser (pg_read_binary_file() reads the WAL segment files),
 and the extensions pg_walinspect, pageinspect and pg_buffercache, which it
-creates if missing. Default settings are fine: wal_level replica or
-logical is not needed, only that wal_compression is off (images would be
-compressed) and that full_page_writes is on; the script checks both.
+creates if missing. Default settings are fine. Any wal_level will do; what
+matters is that wal_compression is off (images would be compressed) and
+that full_page_writes is on, and the script checks both.
 
 It drops and recreates the table notes, then:
 

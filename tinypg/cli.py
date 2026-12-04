@@ -782,13 +782,16 @@ def cmd_trace_checkpoint(args):
     seg = fixture["seg_size"]
     states, frames = [], []
     with tempfile.TemporaryDirectory() as d:
+        changed = set()     # pages changed since the redo point, so dirty
+
         def heap(tabs, written=False):
             out = []
             for name, blk in (("ledger", fixture["last"]), ("hints", 0)):
                 page = tabs[name].read_page(blk).data
                 e = {"name": name, "block": blk, "lsn": lsn_text(page_lsn(page)),
                      "tuples": (int.from_bytes(page[12:14], "little") - 24) // 4,
-                     "state": "written" if written else "dirty"}
+                     "state": "written" if written else
+                              "dirty" if name in changed else "clean"}
                 if written:
                     e["checksum"] = signed16(int.from_bytes(page[8:10], "little"))
                     e["checksum_ok"] = (int.from_bytes(page[8:10], "little")
@@ -798,6 +801,7 @@ def cmd_trace_checkpoint(args):
 
         def step(kind, info):
             wal = info["wal"]
+            changed.add({"insert": "ledger", "hint": "hints"}.get(kind))
             states.append((kind, dict(info), len(wal.records), wal.flushed,
                            heap(info["tables"], kind == "checkpoint")))
         wal, pool, tabs = replay_checkpoint(fixture, d, step)
@@ -850,8 +854,9 @@ def cmd_trace_checkpoint(args):
          next(x for x in states if x[0] == "commit")),
         ("A scan of hints finds its rows' inserting transaction committed and sets"
          " HEAP_XMIN_COMMITTED on each. That is the page's first change since the redo point,"
-         " and with checksums on, MarkBufferDirtyHint() logs the page whole first:"
-         " FPI_FOR_HINT, a record a SELECT wrote. The page's pd_lsn becomes its end.",
+         " so with checksums on, MarkBufferDirtyHint() marks the buffer dirty and logs the"
+         " whole page: FPI_FOR_HINT, a record a SELECT wrote. The page's pd_lsn becomes its"
+         " end.",
          next(x for x in states if x[0] == "hint")),
     ]
     for caption, st in frames_spec:
