@@ -8,6 +8,11 @@ in place and marked dirty, and reaches the file when the buffer is written.
 Next to the file is its free space map, <path>_fsm (fsm.py), which tinypg
 still reads and writes directly, and a table may have a TOAST relation
 (toast.py) for values too big to keep inline.
+
+With a WAL (wal.py, lesson 6), every insert is logged first: the record's
+end LSN becomes the page's pd_lsn, and the log is flushed that far before
+the page is written, by the pool when it writes the buffer, or here when
+there is no pool.
 """
 
 import os
@@ -17,10 +22,11 @@ from .fsm import MAX_HEAP_TUPLE_SIZE, FreeSpaceMap
 from .heaptuple import (MAX_HEAP_TUPLES_PER_PAGE, deform_datums, deform_tuple,
                         form_tuple, make_desc, read_header, set_ctid)
 from .page import BLCKSZ, PD_ALL_VISIBLE, Page, maxalign
+from .wal import log_heap_insert
 
 
 class HeapFile:
-    def __init__(self, path, types, toast=None, pool=None, locator=None):
+    def __init__(self, path, types, toast=None, pool=None, locator=None, wal=None):
         self.path = path
         self.desc = make_desc(types)
         self.toast = toast            # a toast.ToastRel, or None
@@ -34,8 +40,9 @@ class HeapFile:
         self.fsm = FreeSpaceMap(path + "_fsm", self.nblocks)
         self.target_block = None              # rd_targblock: where this session last inserted
         self.pool = pool                      # a bufmgr.SharedBuffers, or None
+        self.wal = wal                        # a wal.WAL, or None
+        self.locator = locator or RelFileLocator(1663, 5, 16384)
         if pool is not None:
-            self.locator = locator or RelFileLocator(1663, 5, 16384)
             pool.smgr.register(self.locator, path)
             self.backend = Backend(pool)
 
@@ -140,7 +147,8 @@ class HeapFile:
         blkno, page, buf = self.page_for_tuple(len(tup))
         offnum = page.add_item(tup, max_items=MAX_HEAP_TUPLES_PER_PAGE)
         h = page.header()
-        if h.flags & PD_ALL_VISIBLE:            # no longer true for everyone
+        all_visible = bool(h.flags & PD_ALL_VISIBLE)
+        if all_visible:                         # no longer true for everyone
             page.set_header(flags=h.flags & ~PD_ALL_VISIBLE)
         # RelationPutHeapTuple(): the stored tuple's t_ctid is its own TID.
         lp = page.item_id(offnum)
@@ -150,10 +158,19 @@ class HeapFile:
         prune = page.header().prune_xid
         if prune == 0 or xid < prune:
             page.set_header(prune_xid=xid)
+        if buf is not None:
+            self.backend.mark_dirty(buf)
+        if self.wal is not None:
+            # XLogInsert(), then PageSetLSN(): pd_lsn is the record's end
+            init = offnum == 1 and page.max_offset() == 1
+            _, end = log_heap_insert(self.wal, self.locator, blkno, offnum, tup, xid,
+                                     init, all_visible)
+            page.set_header(lsn=end)
         if buf is None:
+            if self.wal is not None:
+                self.wal.flush(page.header().lsn)   # the log first, then the page
             self.write_page(blkno, page)
         else:
-            self.backend.mark_dirty(buf)
             self.backend.unlock_release(buf)
         return blkno, offnum
 

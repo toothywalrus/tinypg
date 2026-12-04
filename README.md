@@ -21,6 +21,7 @@ The code as it stands at the end of lesson N is the tag `lesson-NN`:
 | `lesson-03` | TOAST: values too big for a page | pglz compression, compressed and external varlenas, a TOAST relation of chunks, the toaster's rounds; LZ4 decompression |
 | `lesson-04` | The free space map | the `_fsm` fork as a tree of pages of binary trees, categories, `fp_next_slot`, choosing a page for an INSERT, reusing unused line pointers |
 | `lesson-05` | Shared buffers: a page cache with pins and locks | a buffer pool: descriptors with PostgreSQL 19's 64-bit state word, the buffer table, pins and usage counts, content locks, clock-sweep eviction; tables read and written through it |
+| `lesson-06` | The write-ahead log | WAL records built as `XLogRecordAssemble()` builds them, CRC-32C, LSNs, WAL pages and records running on across them, heap insert and commit records, `pd_lsn`, and the log flushed before a page is written |
 
 ```sh
 git checkout lesson-01
@@ -48,6 +49,9 @@ python3 -m tinypg trace-fsm tests/fixtures/pg19_fsm.json
 python3 -m tinypg fsm path/to/table/file_fsm
 python3 -m tinypg compare tests/fixtures/pg19_buffers.json
 python3 -m tinypg trace-buffers tests/fixtures/pg19_buffers.json
+python3 -m tinypg compare tests/fixtures/pg19_wal.json
+python3 -m tinypg waldump tests/fixtures/pg19_wal.json
+python3 -m tinypg trace-wal tests/fixtures/pg19_wal.json
 ```
 
 `inspect` reads any heap file whose column types tinypg knows (`bool`,
@@ -72,10 +76,12 @@ write them, so `compare` checks LZ4 tables by reading the server's pages.
 - `tinypg/fsm.py`: the free space map (`freespace.c`, `fsmpage.c`)
 - `tinypg/bufmgr.py`: shared buffers (`buf_internals.h`, `bufmgr.c`,
   `freelist.c`, `buf_table.c`)
+- `tinypg/wal.py`: the write-ahead log (`xloginsert.c`, `xlog.c`,
+  `xlogrecord.h`, `xlog_internal.h`); `tinypg/crc32c.py`: its checksum
 - `tinypg/toast.py`: TOAST (`heaptoast.c`, `toast_helper.c`,
   `toast_internals.c`, `toast_compression.c`, `detoast.c`)
 - `tinypg/cli.py`: `inspect`, `fsm`, `trace`, `compare`, `trace-layout`,
-  `trace-toast`, `trace-fsm`, `trace-buffers`
+  `trace-toast`, `trace-fsm`, `trace-buffers`, `waldump`, `trace-wal`
 - `tools/record_pg19.py`: records lesson 1's fixture (and the lesson's
   outputs) from a running PostgreSQL 19 server with `pageinspect`
 - `tools/record_tuple_layout.py`: the same for lesson 2
@@ -84,4 +90,6 @@ write them, so `compare` checks LZ4 tables by reading the server's pages.
 - `tools/record_buffers.py`: the same for lesson 5 (needs a server set up
   as its docstring says: a 16-buffer pool, autovacuum and the background
   writer's cleaning off)
+- `tools/record_wal.py`: the same for lesson 6 (reads the WAL segment
+  files through `pg_read_binary_file()`, so it needs a superuser)
 - `tools/pgrec.py`: what the recorders share

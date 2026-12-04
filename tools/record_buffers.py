@@ -34,11 +34,10 @@ import argparse
 import json
 import os
 import re
-import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from pgrec import REPO, Out, psql, shell, value  # noqa: E402
+from pgrec import REPO, Out, Session, psql, shell, value  # noqa: E402
 
 FIXTURE = os.path.join(REPO, "tests", "fixtures", "pg19_buffers.json")
 NEEDS = {"shared_buffers": "128kB", "autovacuum": "off", "bgwriter_lru_maxpages": "0"}
@@ -59,36 +58,6 @@ def books_bufs(filenode):
     return ("SELECT bufferid, relblocknumber AS block, usagecount, pinning_backends AS pins,"
             " isdirty\nFROM pg_buffercache WHERE relfilenode = "
             f"{filenode}\nORDER BY bufferid;")
-
-
-class Session:
-    """A script for one psql session: shown steps echo their query and print
-    psql's table; data steps print one line of JSON or text. Every step is
-    preceded by a marker, so the output can be cut back into steps."""
-
-    def __init__(self):
-        self.lines = ["\\set ON_ERROR_STOP 1"]
-        self.names = []
-
-    def step(self, name, sql, shown=True):
-        self.names.append(name)
-        self.lines.append(f"\\echo @@{name}")
-        if shown:
-            self.lines += ["\\pset format aligned", "\\pset tuples_only off",
-                           "\\set ECHO queries", sql, "\\set ECHO none"]
-        else:
-            self.lines += ["\\pset format unaligned", "\\pset tuples_only on", sql]
-
-    def run(self):
-        script = "\n".join(self.lines + ["\\echo @@end"]) + "\n"
-        run = subprocess.run(["psql", "-X", "-q"], input=script, capture_output=True, text=True)
-        if run.returncode != 0:
-            sys.exit(f"psql failed:\n{run.stdout[-2000:]}\n{run.stderr}")
-        out = run.stdout
-        parts = re.split(r"^@@(\S+)\n", out, flags=re.M)
-        got = dict(zip(parts[1::2], parts[2::2]))
-        assert list(got) == self.names + ["end"], list(got)
-        return got
 
 
 def counts(explain):

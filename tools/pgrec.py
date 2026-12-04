@@ -8,7 +8,9 @@ empty on each call.
 """
 
 import os
+import re
 import subprocess
+import sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -63,3 +65,48 @@ class Out:
         with open(os.path.join(self.path, name), "w") as f:
             f.write(text)
         return text
+
+
+class Session:
+    """A script for one psql session: shown steps echo their query and print
+    psql's table; data steps print one line of JSON or text. Every step is
+    preceded by a marker, so the output can be cut back into steps."""
+
+    def __init__(self):
+        self.lines = ["\\set ON_ERROR_STOP 1"]
+        self.names = []
+
+    def step(self, name, sql, shown=True):
+        self.names.append(name)
+        self.lines.append(f"\\echo @@{name}")
+        if shown:
+            self.lines += ["\\pset format aligned", "\\pset tuples_only off",
+                           "\\set ECHO queries", sql, "\\set ECHO none"]
+        else:
+            self.lines += ["\\pset format unaligned", "\\pset tuples_only on", sql]
+
+    def run(self):
+        script = "\n".join(self.lines + ["\\echo @@end"]) + "\n"
+        run = subprocess.run(["psql", "-X", "-q"], input=script, capture_output=True, text=True)
+        if run.returncode != 0:
+            sys.exit(f"psql failed:\n{run.stdout[-2000:]}\n{run.stderr}")
+        out = run.stdout
+        parts = re.split(r"^@@(\S+)\n", out, flags=re.M)
+        got = dict(zip(parts[1::2], parts[2::2]))
+        assert list(got) == self.names + ["end"], list(got)
+        return got
+
+
+def tables(text):
+    """The result tables in psql's aligned output, in order: each a list of
+    rows, each row a dict from column name to the value as text."""
+    lines, out = text.splitlines(), []
+    for i, line in enumerate(lines):
+        if i and line.startswith("-") and set(line) <= set("-+"):
+            names = [c.strip() for c in lines[i - 1].split("|")]
+            rows, j = [], i + 1
+            while j < len(lines) and not lines[j].startswith("("):
+                rows.append(dict(zip(names, (c.strip() for c in lines[j].split("|")))))
+                j += 1
+            out.append(rows)
+    return out

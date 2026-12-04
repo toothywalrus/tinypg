@@ -1,5 +1,5 @@
 """python3 -m tinypg inspect | fsm | trace | compare | trace-layout | trace-toast | trace-fsm
-                  | trace-buffers
+                  | trace-buffers | waldump | trace-wal
 
 inspect       print the pages of a table file, tinypg's or PostgreSQL's
 fsm           print a free space map file, tinypg's or PostgreSQL's
@@ -12,6 +12,8 @@ trace-toast   what the toaster does to recorded rows, step by step, as JSON
               (lesson 3's figure)
 trace-fsm     the free space map through lesson 4's recording, as JSON
 trace-buffers the buffer pool through lesson 5's recording, as JSON
+waldump       read the WAL bytes of lesson 6's recording with tinypg's reader
+trace-wal     the WAL and the heap pages through lesson 6's recording, as JSON
 """
 
 import argparse
@@ -542,9 +544,317 @@ def cmd_trace_buffers(args):
     print("]}")
 
 
+
+# ---- lesson 6: the write-ahead log ----
+
+def fixture_wal_reader(fixture, key=None):
+    """get(pos, n) over the WAL bytes the recorder read from the server."""
+    f = fixture[key] if key else fixture
+    data, base = bytes.fromhex(f["wal"]), f["start"]
+
+    def get(pos, n):
+        assert base <= pos and pos + n <= base + len(data), "outside the recorded bytes"
+        return data[pos - base:pos - base + n]
+    return get
+
+
+def server_records(fixture):
+    from .wal import next_start, read_record
+    get, seg = fixture_wal_reader(fixture), fixture["seg_size"]
+    recs, pos = [], fixture["start"]
+    while pos < fixture["end"]:
+        r = read_record(get, pos, seg)
+        recs.append(r)
+        pos = next_start(r.end, seg)
+    return recs
+
+
+def record_kind(r):
+    from .wal import RMGR_NAMES, XLOG_HEAP_INIT_PAGE
+    name = RMGR_NAMES.get(r.rmid, str(r.rmid))
+    if r.rmid == 10:
+        return name + (" INSERT+INIT" if r.info & XLOG_HEAP_INIT_PAGE else " INSERT")
+    if r.rmid == 1 and r.info & 0x70 == 0:
+        return name + " COMMIT"
+    return f"{name} info 0x{r.info:02X}"
+
+
+def record_fields(r):
+    """A record's fields as [name, value] pairs, for printing and figures."""
+    import datetime
+    import struct
+    from .wal import lsn_text, unix_time
+    flags = {0x40: "WILL_INIT", 0x20: "HAS_DATA", 0x80: "SAME_REL", 0x10: "HAS_IMAGE"}
+    out = [["xl_tot_len", str(r.tot_len)], ["xl_xid", str(r.xid)],
+           ["xl_prev", lsn_text(r.prev)], ["xl_info", f"0x{r.info:02X}"],
+           ["xl_rmid", f"{r.rmid} ({record_kind(r).split()[0]})"],
+           ["xl_crc", f"0x{r.crc:08X}" + (" (checks out)" if r.crc_ok else " (WRONG)")]]
+    for b in r.blocks:
+        fl = "|".join(v for k, v in flags.items() if b["flags"] & k) or "none"
+        out.append([f"block {b['id']}", f"rel {'/'.join(map(str, b['locator']))}, fork "
+                    f"{b['fork']}, block {b['block']}; {fl}; {b['data_length']} bytes of data"])
+    if r.rmid == 10:
+        off, fl = struct.unpack_from("<HB", r.main)
+        out.append(["main data", f"xl_heap_insert: offnum {off}, flags 0x{fl:02X}"])
+    elif r.rmid == 1:
+        ts, = struct.unpack_from("<q", r.main)
+        when = datetime.datetime.fromtimestamp(unix_time(ts), datetime.timezone.utc)
+        out.append(["main data", f"xact_time {ts} ({when:%Y-%m-%d %H:%M:%S.%f} UTC)"])
+    return out
+
+
+def cmd_waldump(args):
+    """Read the server's WAL bytes in a lesson 6 fixture with tinypg's reader."""
+    from .wal import (PAGE_HEADER, SIZE_OF_XLOG_RECORD, XLOG_BLCKSZ, lsn_text)
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+    get = fixture_wal_reader(fixture)
+    recs = server_records(fixture)
+    print(f"{fixture['end'] - fixture['start']} bytes of WAL from {lsn_text(fixture['start'])}"
+          f" to {lsn_text(fixture['end'])}, read from the segment file: {len(recs)} records")
+    for r in recs:
+        print(f"{lsn_text(r.start)}  {record_kind(r):20} xid {r.xid}  length {r.tot_len}"
+              f"  prev {lsn_text(r.prev)}  CRC {'ok' if r.crc_ok else 'WRONG'}")
+        page = (r.start // XLOG_BLCKSZ + 1) * XLOG_BLCKSZ
+        if r.pages_crossed:
+            magic, info, tli, addr, rem = PAGE_HEADER.unpack(get(page, PAGE_HEADER.size))
+            print(f"    continues after the page header at {lsn_text(page)}: xlp_magic"
+                  f" 0x{magic:04X}, xlp_info 0x{info:04X}, xlp_pageaddr {lsn_text(addr)},"
+                  f" xlp_rem_len {rem}")
+    r = recs[0]
+    print(f"\nthe first record, field by field:")
+    for name, val in record_fields(r):
+        print(f"  {name:11} {val}")
+    raw = r.raw
+    print(f"\nits {r.tot_len} bytes:")
+    hb = len(raw) - sum(len(b['data']) for b in r.blocks) - len(r.main)
+    parts = [("XLogRecord", raw[:SIZE_OF_XLOG_RECORD]),
+             ("block 0 header", raw[24:28]), ("RelFileLocator", raw[28:40]),
+             ("BlockNumber", raw[40:44]), ("main data header", raw[44:hb]),
+             ("xl_heap_header", r.blocks[0]["data"][:5]),
+             ("tuple from t_bits", r.blocks[0]["data"][5:]),
+             ("xl_heap_insert", r.main)]
+    for name, b in parts:
+        h = b.hex(" ")
+        if len(b) > 16:
+            h = b[:16].hex(" ") + f" ... ({len(b)} bytes)"
+        print(f"  {name:18} {h}")
+
+
+def replay_wal(fixture, d, step=None):
+    """Lesson 6's fixture: insert the recorded rows with the recorded xid
+    through a pool and a WAL that continues the server's log where the
+    transaction began, commit with the commit time the server wrote, then
+    the second transaction's row and the eviction of its page.
+    step(kind, info) is called after each insert, the commit and the
+    eviction."""
+    from .bufmgr import FileSmgr, RelFileLocator, SharedBuffers
+    from .wal import WAL, log_commit
+    import struct
+    pool = SharedBuffers(16, FileSmgr())
+    wal = WAL(fixture["start"], fixture["prev"], fixture["tli"], fixture["sysid"],
+              fixture["seg_size"])
+    wal.flushed = fixture["flush_during"]   # as far as the server's log was flushed
+    pool.wal = wal
+    table = HeapFile(os.path.join(d, "notes"), fixture["columns"], pool=pool,
+                     locator=RelFileLocator(*fixture["locator"]), wal=wal)
+    for n, row in enumerate(fixture["rows"]):
+        tid = table.insert(row, fixture["xid"])
+        step and step("insert", {"n": n, "tid": tid, "wal": wal, "table": table, "pool": pool})
+    commit_time, = struct.unpack("<q", server_records(fixture)[-1].main)
+    log_commit(wal, fixture["xid"], commit_time)
+    step and step("commit", {"wal": wal, "table": table, "pool": pool})
+    f = fixture["flush"]
+    table.new_session()
+    wal.insert_lsn, wal.prev_lsn, wal.flushed = f["start"], f["prev"], f["flush_before"]
+    tid = table.insert(f["row"], f["xid"])
+    step and step("insert2", {"tid": tid, "wal": wal, "table": table, "pool": pool})
+    buf = pool.table[next(t for t in pool.table if t.block == tid[0])]
+    evicted, flushed = pool.evict_unpinned(buf, table.backend)
+    step and step("evict", {"buf": buf, "evicted": evicted, "flushed": flushed, "wal": wal,
+                            "table": table, "pool": pool})
+    return wal, table, pool
+
+
+def compare_wal_fixture(fixture):
+    """Returns the number of differences."""
+    from .wal import lsn_text, read_record
+    bad = 0
+    theirs = server_records(fixture)
+    with tempfile.TemporaryDirectory() as d:
+        seen = {}
+
+        def step(kind, info):
+            if kind == "insert2":
+                seen["page_lsn"] = info["table"].read_page(info["tid"][0]).header().lsn
+                seen["flushed"] = info["wal"].flushed
+            if kind == "commit":
+                seen["pages"] = [info["table"].read_page(b)
+                                 for b in range(info["table"].nblocks())]
+            if kind == "evict":
+                seen["after"] = info["wal"].flushed
+        wal, table, pool = replay_wal(fixture, d, step)
+        with open(os.path.join(d, "notes"), "rb") as fh:
+            fh.seek(BLCKSZ * fixture["flush"]["block"])
+            file_lsn = Page(fh.read(BLCKSZ)).header().lsn
+    mine = wal.records[:len(theirs)]
+    print(f"transaction {fixture['xid']}: {len(fixture['rows'])} rows, then COMMIT;"
+          f" tinypg's log starts at {lsn_text(fixture['start'])}, xl_prev"
+          f" {lsn_text(fixture['prev'])}, as the server's did")
+    for (start, end, rec), r, pr in zip(mine, theirs, fixture["records"]):
+        same = start == r.start and end == pr["end"] and rec == r.raw
+        bad += not same
+        print(f"  {lsn_text(start)}  {record_kind(r):20} {len(rec):5} bytes, ends"
+              f" {lsn_text(end)}: {'the same' if same else 'DIFFERENT'}")
+    data = bytes.fromhex(fixture["wal"])
+    ours = wal.read(fixture["start"], fixture["end"])
+    same = ours == data
+    bad += not same
+    print(f"all {len(data)} bytes from {lsn_text(fixture['start'])} to"
+          f" {lsn_text(fixture['end'])}, page headers and padding included:"
+          f" {'the same' if same else 'DIFFERENT'}")
+    for b, (hx, p) in enumerate(zip(fixture["pages"], seen["pages"])):
+        theirs_p = Page(bytes.fromhex(hx))
+        a, m = bytearray(theirs_p.data), bytearray(p.data)
+        a[8:10] = m[8:10] = b"\0\0"                 # pd_checksum: set only on write
+        ok = a == m
+        bad += not ok
+        print(f"heap block {b}: pd_lsn {lsn_text(p.header().lsn)}, PostgreSQL's"
+              f" {lsn_text(theirs_p.header().lsn)}; the whole page"
+              f" {'the same' if ok else 'DIFFERENT'} (pd_checksum aside)")
+    f = fixture["flush"]
+    start, end, rec = wal.records[-1]
+    r = read_record(fixture_wal_reader(fixture, "flush"), f["start"], fixture["seg_size"])
+    same = (start, end, rec) == (r.start, f["end"], r.raw)
+    bad += not same
+    print(f"transaction {f['xid']}: one row, {lsn_text(start)} {record_kind(r)}"
+          f" {len(rec)} bytes: {'the same' if same else 'DIFFERENT'}")
+    checks = [("page LSN", seen["page_lsn"], f["page_lsn"]),
+              ("page LSN in the file after it", file_lsn, f["file_lsn"])]
+    for name, m, t in checks:
+        bad += m != t
+        print(f"  {name}: tinypg {lsn_text(m)}, PostgreSQL {lsn_text(t)}")
+    ok = seen["flushed"] < seen["page_lsn"] <= seen["after"]
+    bad += not ok
+    print(f"  evicting the buffer flushed tinypg's log from {lsn_text(seen['flushed'])} to"
+          f" {lsn_text(seen['after'])} before writing the page"
+          f" (PostgreSQL's: to {lsn_text(f['flush_after'])})")
+    print("every record the same" if not bad else f"{bad} differences")
+    return bad
+
+
+
+def cmd_trace_wal(args):
+    """Lesson 6's figure: the WAL pages and the two heap pages after each
+    step of replay_wal(), as JSON."""
+    from .wal import XLOG_BLCKSZ, lsn_text, read_record
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+    theirs = server_records(fixture)
+    f2 = fixture["flush"]
+    theirs.append(read_record(fixture_wal_reader(fixture, "flush"), f2["start"],
+                              fixture["seg_size"]))
+    base = fixture["start"] - fixture["start"] % XLOG_BLCKSZ
+    last = f2["end"] - 1
+    npages = last // XLOG_BLCKSZ - base // XLOG_BLCKSZ + 1
+    assert npages <= 4, "the figure draws at most four WAL pages"
+    frames = []
+    labels = {}
+
+    def heap(table, pool, written=()):
+        out = []
+        for b in range(table.nblocks()):
+            tag = next((t for t in pool.table if t.block == b), None)
+            if tag is None and b not in written:
+                continue
+            page = table.read_page(b)
+            out.append({"block": b, "lsn": lsn_text(page.header().lsn),
+                        "tuples": page.max_offset(),
+                        "state": "written" if b in written else "dirty"})
+        return out
+
+    def frame(caption, wal, current, table, pool, written=()):
+        recs = []
+        for i, (start, end, rec) in enumerate(wal.records):
+            kind = "commit" if rec[17] == 1 else "ours"
+            recs.append({"start": start - base, "end": end - base, "label": labels[i],
+                         "kind": kind})
+        others = [{"start": 40 if base % fixture["seg_size"] == 0 else 24,
+                   "end": fixture["start"] - base, "label": "earlier", "kind": "other"}]
+        if len(wal.records) > len(fixture["rows"]) + 1 and f2["start"] > fixture["end"]:
+            from .wal import next_start
+            gap0 = next_start(fixture["end"], fixture["seg_size"])
+            if f2["start"] > gap0:
+                others.append({"start": gap0 - base, "end": f2["start"] - base,
+                               "label": "other", "kind": "other"})
+        pages = []
+        for k in range(npages):
+            addr = base + k * XLOG_BLCKSZ
+            pg = wal.pages.get(addr)  # noqa
+            pages.append({"addr": lsn_text(addr), "hdr": 40 if addr % fixture["seg_size"] == 0
+                          else 24, "rem": int.from_bytes(pg[16:20], "little") if pg else 0})
+        start, end, rec = wal.records[current]
+        r = read_record(lambda pos, n: wal.read(pos, pos + n), start, fixture["seg_size"])
+        same = rec == theirs[current].raw
+        frames.append({"caption": caption, "pages": pages, "records": others + recs,
+                       "current": len(others) + current, "insert": wal.insert_lsn - base,
+                       "flushed": max(wal.flushed - base, 0), "heap": heap(table, pool, written),
+                       "fields": record_fields(r), "pg": {"same": same}})
+
+    def step(kind, info):
+        wal, table, pool = info["wal"], info["table"], info["pool"]
+        n = len(wal.records) - 1
+        start, end, rec = wal.records[-1]
+        r = read_record(lambda pos, k: wal.read(pos, pos + k), start, fixture["seg_size"])
+        if kind == "insert":
+            labels[n] = f"row {info['n'] + 1}"
+            b, o = info["tid"]
+            init = r.info & 0x80
+            text = (f"Row {info['n'] + 1} goes to block {b}, offset {o}"
+                    + (", the first row of a new page, so the record is INSERT+INIT: redo"
+                       " can build the page from nothing" if init else "")
+                    + f". Its record is {len(rec)} bytes at {lsn_text(start)}, and its xl_prev"
+                    f" is {lsn_text(r.prev)}, where the record before it starts. Block {b}'s"
+                    f" pd_lsn becomes {lsn_text(end)}, the end of the record.")
+            if r.pages_crossed:
+                nxt = (start // XLOG_BLCKSZ + 1) * XLOG_BLCKSZ
+                rem = int.from_bytes(wal.pages[nxt][16:20], "little")
+                text += (f" It doesn't fit on its WAL page: the rest follows the next page's"
+                         f" header, whose xlp_rem_len says {rem} bytes of it are left.")
+            frame(text, wal, n, table, pool)
+        elif kind == "commit":
+            labels[n] = "commit"
+            frame(f"COMMIT writes a {len(rec)}-byte Transaction record holding the commit"
+                  f" time, at {lsn_text(start)}, and waits until the log is flushed up to its"
+                  f" end, {lsn_text(end)}. The heap page is still only in shared"
+                  f" buffers, dirty, and its pd_lsn hasn't moved: the commit didn't change it.", wal, n, table, pool)
+        elif kind == "insert2":
+            labels[n] = f"row {f2['row'][0]}"
+            b, o = info["tid"]
+            frame(f"A second transaction inserts row {f2['row'][0]}, a short one, into block {b}, offset {o}: a"
+                  f" {len(rec)}-byte record at {lsn_text(start)}. Block {b}'s pd_lsn becomes"
+                  f" {lsn_text(end)}, but the log is flushed only to"
+                  f" {lsn_text(f2['flush_before'])}, as the server's was at that moment.",
+                  wal, n, table, pool)
+        elif kind == "evict":
+            frame(f"pg_buffercache_evict() writes block {f2['block']} out. FlushBuffer() first flushes the"
+                  f" log at least to the page's LSN, {lsn_text(f2['page_lsn'])} (the server"
+                  f" flushed to {lsn_text(f2['flush_after'])}); only then is the page written,"
+                  f" holding a row whose transaction has not committed.",
+                  wal, len(wal.records) - 1, table, pool, written=(f2["block"],))
+
+    with tempfile.TemporaryDirectory() as d:
+        replay_wal(fixture, d, step)
+    print(json.dumps({"frames": frames}, indent=1))
+
+
 def cmd_compare(args):
     with open(args.fixture) as f:
         fixture = json.load(f)
+    if "flush" in fixture and "wal" in fixture:
+        if compare_wal_fixture(fixture):
+            raise SystemExit(1)
+        return
     if "nbuffers" in fixture:
         if compare_buffers_fixture(fixture):
             raise SystemExit(1)
@@ -905,5 +1215,11 @@ def main(argv=None):
     s = sub.add_parser("trace-buffers", help="lesson 5's buffer pool steps, as JSON")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_trace_buffers)
+    s = sub.add_parser("waldump", help="lesson 6's WAL bytes, read by tinypg")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_waldump)
+    s = sub.add_parser("trace-wal", help="lesson 6's WAL steps, as JSON")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_trace_wal)
     args = p.parse_args(argv)
     args.run(args)
