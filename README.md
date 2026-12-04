@@ -24,6 +24,7 @@ The code as it stands at the end of lesson N is the tag `lesson-NN`:
 | `lesson-06` | The write-ahead log | WAL records built as `XLogRecordAssemble()` builds them, CRC-32C, LSNs, WAL pages and records running on across them, heap insert and commit records, `pd_lsn`, and the log flushed before a page is written |
 | `lesson-07` | Checkpoints, full-page writes and checksums | `pg_checksum_page()`, full-page images with their hole, `FPI_FOR_HINT` when a hint bit dirties a page, and an online checkpoint: the redo record, `BufferSync()`, the checkpoint record |
 | `lesson-08` | Crash recovery: replaying the log | reading `pg_control`, reading the log forward from the redo point until a record isn't valid, restoring page images, applying a record only when it ends past the page's `pd_lsn`, heap insert redo, checksums verified when a page is read |
+| `lesson-09` | Transaction IDs and the commit log | lazy xid assignment, parents before subtransactions, the next-xid counter and its wraparound, `pg_xact` pages and segment files (two bits per xid), commit and abort with subtransactions, sub-committed across pages, ZEROPAGE for a new page, redo of commit, abort and ZEROPAGE records |
 
 ```sh
 git checkout lesson-01
@@ -60,6 +61,9 @@ python3 -m tinypg trace-checkpoint tests/fixtures/pg19_checkpoint.json
 python3 -m tinypg recover tests/fixtures/pg19_recovery.json crash1
 python3 -m tinypg recover tests/fixtures/pg19_recovery.json crash2
 python3 -m tinypg trace-recovery tests/fixtures/pg19_recovery.json
+python3 -m tinypg clog tests/fixtures/pg19_xact.json part1
+python3 -m tinypg clog tests/fixtures/pg19_xact.json part2
+python3 -m tinypg trace-xact tests/fixtures/pg19_xact.json
 ```
 
 `inspect` reads any heap file whose column types tinypg knows (`bool`,
@@ -90,11 +94,13 @@ write them, so `compare` checks LZ4 tables by reading the server's pages.
   `tinypg/checkpoint.py`: online checkpoints (`CreateCheckPoint()`)
 - `tinypg/recovery.py`: crash recovery (`xlogrecovery.c`, `xlogutils.c`,
   `heapam_xlog.c`)
+- `tinypg/clog.py`: transaction IDs and the commit log (`varsup.c`,
+  `xact.c`, `clog.c`)
 - `tinypg/toast.py`: TOAST (`heaptoast.c`, `toast_helper.c`,
   `toast_internals.c`, `toast_compression.c`, `detoast.c`)
 - `tinypg/cli.py`: `inspect`, `fsm`, `trace`, `compare`, `trace-layout`,
   `trace-toast`, `trace-fsm`, `trace-buffers`, `waldump`, `trace-wal`, `checksums`, `trace-checkpoint`,
-  `recover`, `trace-recovery`
+  `recover`, `trace-recovery`, `clog`, `trace-xact`
 - `tools/record_pg19.py`: records lesson 1's fixture (and the lesson's
   outputs) from a running PostgreSQL 19 server with `pageinspect`
 - `tools/record_tuple_layout.py`: the same for lesson 2
@@ -110,4 +116,6 @@ write them, so `compare` checks LZ4 tables by reading the server's pages.
 - `tools/record_recovery.py`: the same for lesson 8. It makes a cluster of
   its own with `initdb` in a directory you name and crashes it twice, so it
   needs PostgreSQL 19's programs, not a running server
+- `tools/record_xact.py`: the same for lesson 9, also on a cluster of its
+  own, whose xids nothing else takes
 - `tools/pgrec.py`: what the recorders share

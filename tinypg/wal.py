@@ -66,7 +66,7 @@ RM_XLOG_ID, RM_XACT_ID, RM_HEAP_ID = 0, 1, 10
 XLOG_CHECKPOINT_ONLINE = 0x10
 XLOG_FPI_FOR_HINT = 0xA0
 XLOG_CHECKPOINT_REDO = 0xE0
-RMGR_NAMES = {0: "XLOG", 1: "Transaction", 2: "Storage", 8: "Standby", 9: "Heap2",
+RMGR_NAMES = {0: "XLOG", 1: "Transaction", 2: "Storage", 3: "CLOG", 8: "Standby", 9: "Heap2",
               10: "Heap"}
 XLOG_HEAP_INSERT = 0x00
 XLOG_HEAP_INIT_PAGE = 0x80

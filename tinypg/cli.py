@@ -588,8 +588,10 @@ def record_kind(r):
     name = RMGR_NAMES.get(r.rmid, str(r.rmid))
     if r.rmid == 10:
         return name + (" INSERT+INIT" if r.info & XLOG_HEAP_INIT_PAGE else " INSERT")
-    if r.rmid == 1 and r.info & 0x70 == 0:
-        return name + " COMMIT"
+    if r.rmid == 1 and r.info & 0x70 in (0x00, 0x20):
+        return name + (" COMMIT" if r.info & 0x70 == 0 else " ABORT")
+    if r.rmid == 3 and r.info & 0xF0 == 0:
+        return name + " ZEROPAGE"
     if r.rmid == 0:
         kinds = {0x10: "CHECKPOINT_ONLINE", 0xA0: "FPI_FOR_HINT", 0xE0: "CHECKPOINT_REDO"}
         return name + " " + kinds.get(r.info & 0xF0, f"info 0x{r.info:02X}")
@@ -1724,6 +1726,203 @@ def cmd_fsm(args):
               + f"; fp_next_slot: {fp.next_slot}")
 
 
+
+def xact_fixture_get(part):
+    """A get(pos, n) over one part of lesson 9's recorded WAL."""
+    wal, base = bytes.fromhex(part["wal"]), part["wal_start"]
+
+    def get(pos, n):
+        assert base <= pos and pos + n <= base + len(wal), "outside the recorded WAL"
+        return wal[pos - base:pos - base + n]
+    return get
+
+
+def cmd_clog(args):
+    """Lesson 9: PostgreSQL's pg_xact/0000 as recorded at a checkpoint, the
+    commit and abort records after it applied by tinypg, the result
+    compared with the file at the next checkpoint, and the recorded xids'
+    two bits read from that file."""
+    from .clog import STATUS_NAMES, Clog, place, replay
+    from .wal import lsn_text
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+    part = fixture[args.part]
+    before, after = bytes.fromhex(part["before"]), bytes.fromhex(part["after"])
+    clog = Clog.from_segments({0: before})
+    print(f"pg_xact/0000 at the checkpoint whose redo point is {lsn_text(part['redo'])}:"
+          f" {len(before)} bytes, {len(before) // 8192} page{'s' * (len(before) > 8192)}")
+    print(f"the commit log records from there to the next checkpoint, at {lsn_text(part['end'])}:")
+    replay(clog, xact_fixture_get(part), part["redo"], part["end"], fixture["seg_size"],
+           lambda rec, text: print(f"  {lsn_text(rec.start)}  {record_kind(rec):22} {text}"))
+    mine = clog.segment(0)
+    same = mine == after
+    print(f"pg_xact/0000 afterwards: {len(mine)} bytes, "
+          + ("the same as PostgreSQL's after its checkpoint" if same else
+             f"DIFFERENT from PostgreSQL's ({len(after)} bytes)"))
+    xids = part["xids"]
+    xids = list(xids.values()) if isinstance(xids, dict) else xids
+    server = Clog.from_segments({0: after})
+    print("the xids, read from PostgreSQL's file:")
+    print("    xid  page  byte  bits  value  status")
+    for x in xids:
+        pageno, byteno, shift = place(x)
+        v = server.get(x)
+        print(f"  {x:>5}  {pageno:>4}  {byteno:>4}  {shift}-{shift + 1}   {v:02b}     {STATUS_NAMES[v]}")
+    return 0 if same else 1
+
+
+
+def cmd_trace_xact(args):
+    """Lesson 9's figure: the recorded sessions run through tinypg's
+    Transaction from the recorded pg_xact/0000, statement by statement.
+    Each frame has the next xid, the commit log bytes that hold the
+    lesson's xids (each cell: xid, two bits, status, what took it) and the
+    records the statement wrote; at each checkpoint the bytes are compared
+    with PostgreSQL's file."""
+    import struct
+    from .checkpoint import CheckPoint
+    from .clog import STATUS_NAMES, Clog, Transaction, XidGen, parse_xact
+    from .wal import next_start, read_next_record
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+    seg = fixture["seg_size"]
+    frames = []
+
+    def first_next_xid(part):
+        get = xact_fixture_get(part)
+        rec = read_next_record(get, part["redo"], None, seg)
+        while not (rec.rmid == 0 and rec.info == 0x10):
+            rec = read_next_record(get, next_start(rec.end, seg), rec.start, seg)
+        return CheckPoint.unpack(rec.main).next_xid
+
+    class Run:
+        def __init__(self, part, title, byte_range):
+            self.part, self.title, self.byte_range = part, title, byte_range
+            self.clog = Clog.from_segments({0: bytes.fromhex(part["before"])})
+            self.clog.on_set = self.on_set
+            self.changed, self.logged, self.who = set(), [], {}
+            self.gen = XidGen(first_next_xid(part), self.clog, self.log)
+            self.per_bit = None          # caption function while frames follow each bit
+
+        def log(self, rmid, info, xid, main):
+            if rmid == 1:
+                status, subs = parse_xact(info, main)
+                self.logged.append(f"Transaction {'COMMIT' if status == 1 else 'ABORT'} xid {xid}"
+                                   + (f"; subxacts: {', '.join(map(str, subs))}" if subs else ""))
+            else:
+                self.logged.append(f"CLOG ZEROPAGE page {struct.unpack('<q', main)[0]}")
+
+        def on_set(self, x, old, new):
+            self.changed.add(x)
+            if self.per_bit:
+                self.frame(self.per_bit(x, old, new))
+
+        def cells(self, compare):
+            out = []
+            for pageno, byteno in self.byte_range:
+                if pageno not in self.clog.pages:
+                    out.append({"page": pageno, "byte": byteno, "absent": True})
+                    continue
+                cs = []
+                for k in range(4):
+                    x = pageno * 32768 + byteno * 4 + k
+                    v = self.clog.get(x)
+                    c = {"xid": x, "bits": f"{v:02b}", "status": STATUS_NAMES[v],
+                         "who": self.who.get(x, "")}
+                    if x in self.changed:
+                        c["c"] = "set"
+                    cs.append(c)
+                b = {"page": pageno, "byte": byteno, "cells": cs,
+                     "value": f"{self.clog.pages[pageno][byteno]:08b}"}
+                if compare:
+                    data = bytes.fromhex(self.part[compare])
+                    b["server"] = f"{data[pageno * 8192 + byteno]:08b}"
+                    b["same"] = data == self.clog.segment(0)
+                out.append(b)
+            return out
+
+        def frame(self, caption, compare=None):
+            frames.append({"caption": caption, "title": self.title, "next": self.gen.next_xid,
+                           "bytes": self.cells(compare), "records": self.logged})
+            self.changed, self.logged = set(), []
+
+        def write(self, t, who):
+            x = t.write()
+            self.who[x] = who
+            return x
+
+    r = Run(fixture["part1"], "pg_xact/0000, page 0, bytes 166 and 167", [(0, 166), (0, 167)])
+    r.frame(f"pg_xact/0000 as PostgreSQL's CHECKPOINT wrote it. The next xid is {r.gen.next_xid};"
+            " every xid from there on is 00 (in progress): nothing has finished them.")
+    t = Transaction(r.gen, r.log)
+    r.frame("BEGIN; SELECT count(*) FROM items. A transaction that has only read has no xid:"
+            f" the next xid is still {r.gen.next_xid}.")
+    x = r.write(t, "row 1")
+    r.frame(f"INSERT: the transaction's first write takes xid {x} and the counter moves on."
+            " Nothing is written to the commit log: 00 already says in progress.")
+    t.commit()
+    r.frame(f"COMMIT: a commit record, then xid {x}'s two bits become 01, committed.")
+    t = Transaction(r.gen, r.log)
+    x = r.write(t, "row 2")
+    r.frame(f"Another transaction inserts: xid {x}.")
+    t.rollback()
+    r.frame(f"ROLLBACK: an abort record, then {x}'s bits become 10, aborted.")
+    a = Transaction(r.gen, r.log)
+    x = r.write(a, "session A")
+    r.frame(f"Session A inserts: xid {x}. It then waits in pg_sleep(), its transaction open.")
+    t = Transaction(r.gen, r.log)
+    x = r.write(t, "top level")
+    r.frame(f"BEGIN; INSERT: xid {x}, the top level of the next transaction.")
+    t.savepoint("a")
+    x = r.write(t, "savepoint a")
+    r.frame(f"SAVEPOINT a; INSERT: the subtransaction takes an xid of its own, {x}.")
+    t.savepoint("b")
+    x = r.write(t, "savepoint b")
+    r.frame(f"SAVEPOINT b; INSERT: xid {x}.")
+    t.rollback_to("b")
+    r.frame(f"ROLLBACK TO b: subtransaction {x} aborts on its own, with an abort record of"
+            " its own; the transaction goes on.")
+    t.release("a")
+    r.frame("RELEASE a: nothing is written. Savepoint a's xid joins the top level's list of"
+            " committed subtransactions.")
+    top = t.stack[0].xid[0]
+    r.per_bit = lambda x, old, new: (
+        "COMMIT: the commit record lists the subtransaction. Then the bits change in three"
+        f" steps, as clog.c orders them (the recording can't see the steps): first {x} goes"
+        " to 11, sub-committed ..."
+        if new == 3 else f"... then the top level, {x}, to 01. A reader that finds 11 looks"
+        " up the parent in pg_subtrans, so from here both count as committed ..."
+        if x == top else f"... and last {x}, from 11 to 01.")
+    t.commit()
+    r.per_bit = None
+    r.frame("CHECKPOINT writes the page. Compared with PostgreSQL's pg_xact/0000 after its"
+            " CHECKPOINT: the same bytes.", "mid")
+    a.rollback()
+    r.frame("pg_terminate_backend() ends session A. Its backend writes an abort record for"
+            f" {r.part['xids']['open']} before it exits, and the bits become 10."
+            " After the next CHECKPOINT, the same bytes as PostgreSQL's file.", "after")
+
+    p2 = fixture["part2"]
+    r = Run(p2, "pg_xact/0000, the last byte of page 0 and the first of page 1",
+            [(0, 8191), (1, 0)])
+    r.who.update({x: "the script" for x in range(p2["taken_from"], p2["xids"][0])})
+    r.frame(f"Later: the script has taken xids {p2['taken_from']} to 32765, one committed"
+            f" transaction each, and checkpointed. Next xid {r.gen.next_xid}. Page 1, for xids"
+            " 32768 to 65535, doesn't exist yet: the file is 8192 bytes.")
+    for i, x0 in enumerate(p2["xids"]):
+        t = Transaction(r.gen, r.log)
+        x = r.write(t, f"row {7 + i}")
+        r.frame(f"INSERT: xid {x}." + (
+            " The first xid of page 1: before handing it out, GetNewTransactionId() zeroes"
+            " the page and logs that it did (CLOG ZEROPAGE)." if x == 32768 else ""))
+        t.commit() if i % 2 == 0 else t.rollback()
+        r.frame(("COMMIT" if i % 2 == 0 else "ROLLBACK") + f": {x} becomes "
+                + ("01." if i % 2 == 0 else "10."))
+    r.frame("CHECKPOINT: pg_xact/0000 is now 16384 bytes, two pages, and the same as"
+            " PostgreSQL's.", "after")
+    print(json.dumps({"frames": frames}))
+    return 0
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="python3 -m tinypg")
     sub = p.add_subparsers(required=True)
@@ -1776,8 +1975,15 @@ def main(argv=None):
     s = sub.add_parser("trace-recovery", help="lesson 8's replay, as JSON")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_trace_recovery)
+    s = sub.add_parser("clog", help="lesson 9: recorded pg_xact files and the records between")
+    s.add_argument("fixture")
+    s.add_argument("part", choices=["part1", "part2"])
+    s.set_defaults(run=cmd_clog)
+    s = sub.add_parser("trace-xact", help="lesson 9's sessions and commit log, as JSON")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_trace_xact)
     s = sub.add_parser("trace-wal", help="lesson 6's WAL steps, as JSON")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_trace_wal)
     args = p.parse_args(argv)
-    args.run(args)
+    return args.run(args)
