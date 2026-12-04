@@ -25,7 +25,7 @@ runs before the rows go in, so that catalog reads later set no hint bits
 With the server down, the script copies pg_control, stock's file and the
 WAL from the redo point on, runs pg_controldata and pg_waldump, and tears
 block 1 of stock: bytes 0-4095 as the eviction wrote them, 4096-8191 as
-they were before the checkpoint, as if the eviction's write had stopped
+the checkpoint wrote them, as if the eviction's write had stopped
 halfway. (A crash rarely tears a page; this one is made by hand.) A copy
 of the torn page is left in the data directory as torn-block-1.page so
 the restarted server can compute its checksum. Then it restarts the
