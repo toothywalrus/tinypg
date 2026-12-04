@@ -2,7 +2,7 @@
 (tools/record_xact.py). The recorded pg_xact files must read as the
 statuses pg_xact_status() reported; replaying the recorded commit, abort
 and ZEROPAGE records over the file from one checkpoint must give the file
-at the next, byte for byte; and the recorded sessions, run through tinypg's
+at the part's last recorded checkpoint, byte for byte; and the recorded sessions, run through tinypg's
 Transaction from the checkpoint's next xid, must get the same xids, write
 the same records (but for commit times) and the same file."""
 
@@ -57,7 +57,7 @@ class Postgres19XactTest(unittest.TestCase):
         self.assertEqual([a2.get(v) for v in self.p2["xids"]],
                          [COMMITTED, ABORTED, COMMITTED, ABORTED])
 
-    def test_replay_gives_the_next_checkpoints_file(self):
+    def test_replay_gives_the_last_checkpoints_file(self):
         for part in (self.p1, self.p2):
             clog = self.clog(part, "before")
             replay(clog, xact_fixture_get(part), part["redo"], part["end"],

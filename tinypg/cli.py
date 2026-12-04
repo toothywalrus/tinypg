@@ -1740,8 +1740,8 @@ def xact_fixture_get(part):
 def cmd_clog(args):
     """Lesson 9: PostgreSQL's pg_xact/0000 as recorded at a checkpoint, the
     commit and abort records after it applied by tinypg, the result
-    compared with the file at the next checkpoint, and the recorded xids'
-    two bits read from that file."""
+    compared with the file at the part's last recorded checkpoint, and the
+    recorded xids' two bits read from that file."""
     from .clog import STATUS_NAMES, Clog, place, replay
     from .wal import lsn_text
     with open(args.fixture) as f:
@@ -1751,7 +1751,8 @@ def cmd_clog(args):
     clog = Clog.from_segments({0: before})
     print(f"pg_xact/0000 at the checkpoint whose redo point is {lsn_text(part['redo'])}:"
           f" {len(before)} bytes, {len(before) // 8192} page{'s' * (len(before) > 8192)}")
-    print(f"the commit log records from there to the next checkpoint, at {lsn_text(part['end'])}:")
+    print(f"the commit log records from there to the last recorded checkpoint,"
+          f" at {lsn_text(part['end'])}:")
     replay(clog, xact_fixture_get(part), part["redo"], part["end"], fixture["seg_size"],
            lambda rec, text: print(f"  {lsn_text(rec.start)}  {record_kind(rec):22} {text}"))
     mine = clog.segment(0)
@@ -1895,12 +1896,15 @@ def cmd_trace_xact(args):
         if x == top else f"... and last {x}, from 11 to 01.")
     t.commit()
     r.per_bit = None
+    same = r.clog.segment(0) == bytes.fromhex(r.part["mid"])
     r.frame("CHECKPOINT writes the page. Compared with PostgreSQL's pg_xact/0000 after its"
-            " CHECKPOINT: the same bytes.", "mid")
+            " CHECKPOINT: " + ("the same bytes." if same else "DIFFERENT."), "mid")
     a.rollback()
+    same = r.clog.segment(0) == bytes.fromhex(r.part["after"])
     r.frame("pg_terminate_backend() ends session A. Its backend writes an abort record for"
             f" {r.part['xids']['open']} before it exits, and the bits become 10."
-            " After the next CHECKPOINT, the same bytes as PostgreSQL's file.", "after")
+            " After the next CHECKPOINT, " + ("the same bytes as" if same else "DIFFERENT from")
+            + " PostgreSQL's file.", "after")
 
     p2 = fixture["part2"]
     r = Run(p2, "pg_xact/0000, the last byte of page 0 and the first of page 1",
@@ -1918,8 +1922,9 @@ def cmd_trace_xact(args):
         t.commit() if i % 2 == 0 else t.rollback()
         r.frame(("COMMIT" if i % 2 == 0 else "ROLLBACK") + f": {x} becomes "
                 + ("01." if i % 2 == 0 else "10."))
-    r.frame("CHECKPOINT: pg_xact/0000 is now 16384 bytes, two pages, and the same as"
-            " PostgreSQL's.", "after")
+    same = r.clog.segment(0) == bytes.fromhex(r.part["after"])
+    r.frame("CHECKPOINT: pg_xact/0000 is now 16384 bytes, two pages, and "
+            + ("the same as" if same else "DIFFERENT from") + " PostgreSQL's.", "after")
     print(json.dumps({"frames": frames}))
     return 0
 
