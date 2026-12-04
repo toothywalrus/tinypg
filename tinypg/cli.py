@@ -1,6 +1,7 @@
-"""python3 -m tinypg inspect | trace | compare | trace-layout | trace-toast
+"""python3 -m tinypg inspect | fsm | trace | compare | trace-layout | trace-toast | trace-fsm
 
 inspect       print the pages of a table file, tinypg's or PostgreSQL's
+fsm           print a free space map file, tinypg's or PostgreSQL's
 trace         replay recorded INSERTs, print each page state as JSON (the
               step-through figure in lesson 1 is drawn from this)
 compare       replay recorded INSERTs, compare tinypg's pages with PostgreSQL's
@@ -8,6 +9,7 @@ trace-layout  how each column of recorded rows is placed in the tuple, as
               JSON (lesson 2's figure)
 trace-toast   what the toaster does to recorded rows, step by step, as JSON
               (lesson 3's figure)
+trace-fsm     the free space map through lesson 4's recording, as JSON
 """
 
 import argparse
@@ -131,6 +133,7 @@ def replay(fixture, path, on_insert=None, trace_row=None):
     table = HeapFile(path, cols, toast)
     n = 0
     for ins in fixture["inserts"]:
+        table.new_session()           # the recorder ran each INSERT in its own psql
         for row in ins["rows"]:
             n += 1
             row = [coerce(a.type.name, fixture_value(v)) for a, v in zip(table.desc, row)]
@@ -221,9 +224,102 @@ def compare_pages(theirs, mine, label="block"):
     return total
 
 
+def fsm_differences(theirs, mine):
+    """FSM pages, byte by byte: one line for all of them, then a line per
+    field that differs (a header field, fp_next_slot, or a tree node)."""
+    from .fsm import CONTENTS, NODES
+    regions, same = {}, 0
+    for blkno, (pg, tiny) in enumerate(zip(theirs, mine)):
+        for i in range(BLCKSZ):
+            if pg.data[i] == tiny.data[i]:
+                same += 1
+                continue
+            if i < CONTENTS:
+                name = next(n for lo, hi, n in HEADER_FIELDS if lo <= i < hi)
+            else:
+                name = "fp_next_slot" if i < NODES else f"node {i - NODES}"
+            regions.setdefault((blkno, name), []).append(i)
+    lsn_only = all(name == "pd_lsn" for _, name in regions)
+    print(f"  FSM: PostgreSQL {len(theirs)} pages, tinypg {len(mine)};"
+          f" {same} of {BLCKSZ * min(len(theirs), len(mine))} bytes identical"
+          + (", all but pd_lsn" if regions and lsn_only else ""))
+    for (blkno, name), offs in regions.items():
+        if name != "pd_lsn":
+            print(f"    block {blkno} {name}: postgres {theirs[blkno].data[offs[0]]},"
+                  f" tinypg {mine[blkno].data[offs[0]]}")
+    return len(regions)
+
+
+def replay_fsm(fixture, d, step):
+    """Lesson 4's fixture: one INSERT of many rows, a DELETE and VACUUM,
+    then one-row INSERTs from new sessions. tinypg replays the INSERTs; for
+    VACUUM, which it does not have yet, it takes the heap pages the server's
+    VACUUM left and does only VACUUM's part in the map: record each page's
+    free space, then bring the upper levels up to date. step(event, table,
+    info) is called after each row, after VACUUM, and after each one-row
+    INSERT, with the search path it took when tracing."""
+    table = HeapFile(os.path.join(d, "cards"), fixture["columns"])
+    bulk = fixture["bulk"]
+    table.new_session()
+    for n, row in enumerate(bulk["rows"], 1):
+        row = [coerce(a.type.name, fixture_value(v)) for a, v in zip(table.desc, row)]
+        tid = table.insert(row, xid=bulk["xid"])
+        step("row", table, {"n": n, "tid": tid, "last": n == len(bulk["rows"])})
+    with open(table.path, "wb") as f:                 # the heap as VACUUM left it
+        f.write(b"".join(bytes.fromhex(h) for h in fixture["vacuum"]["heap"]))
+    for blk in range(table.nblocks()):
+        table.fsm.record(blk, table.read_page(blk).heap_free_space())
+    table.fsm.vacuum_range(0, table.nblocks())
+    step("vacuum", table, {})
+    for ins in fixture["singles"]:
+        table.new_session()
+        row = [coerce(a.type.name, fixture_value(v)) for a, v in zip(table.desc, ins["rows"][0])]
+        table.fsm.trace = []
+        tid = table.insert(row, xid=ins["xid"])
+        visits, table.fsm.trace = table.fsm.trace, None
+        step("single", table, {"ins": ins, "row": row, "tid": tid, "visits": visits})
+    return table
+
+
+def compare_fsm_fixture(fixture, d):
+    def pages(hexes):
+        return [Page(bytes.fromhex(h)) for h in hexes]
+
+    def mine(f):
+        return [f.read_page(b) if hasattr(f, "read_page") else f.peek(b).page
+                for b in range(f.nblocks())]
+
+    def step(event, table, info):
+        if event == "row" and info["last"]:
+            bulk = fixture["bulk"]
+            print(f"one INSERT of {info['n']} rows: PostgreSQL wrote {len(bulk['heap'])} heap"
+                  f" pages and {len(bulk['fsm'])} FSM pages, tinypg {table.nblocks()} and"
+                  f" {table.fsm.nblocks()}")
+            compare_pages(pages(bulk["heap"]), mine(table))
+            fsm_differences(pages(bulk["fsm"]), mine(table.fsm))
+        elif event == "vacuum":
+            print("DELETE and VACUUM: tinypg records the free space of the server's"
+                  " vacuumed pages, then updates the upper levels")
+            fsm_differences(pages(fixture["vacuum"]["fsm"]), mine(table.fsm))
+        elif event == "single":
+            ins, tid = info["ins"], info["tid"]
+            same = "same" if list(tid) == ins["ctid"] else "DIFFERENT"
+            print(f"new session, INSERT ({info['row'][0]}, ...): PostgreSQL chose"
+                  f" ({ins['ctid'][0]},{ins['ctid'][1]}), tinypg ({tid[0]},{tid[1]}) ({same})")
+            fsm_differences(pages(ins["fsm"]), mine(table.fsm))
+
+    table = replay_fsm(fixture, d, step)
+    print("the heap after the one-row INSERTs:")
+    compare_pages(pages(fixture["final_heap"]), mine(table))
+
+
 def cmd_compare(args):
     with open(args.fixture) as f:
         fixture = json.load(f)
+    if "bulk" in fixture:
+        with tempfile.TemporaryDirectory() as d:
+            compare_fsm_fixture(fixture, d)
+        return
     for name, tf in fixture_tables(fixture):
         if args.table and name not in args.table.split(","):
             continue
@@ -447,6 +543,99 @@ def cmd_trace_toast(args):
     print("]}")
 
 
+def fsm_frame(table, caption, path=None, chosen=None, pg=None):
+    """The state the pg-fsm figure draws: the bottom FSM page's tree over
+    heap pages 0-7, slot 0 of the two pages above it, every fp_next_slot,
+    and the free space each heap page really has."""
+    from .fsm import NON_LEAF_NODES_PER_PAGE, FSM_ROOT_LEVEL
+    fsm = table.fsm
+    pages = []
+    for blk in range(fsm.nblocks()):
+        fp = fsm.peek(blk)
+        pages.append({"block": blk, "level": FSM_ROOT_LEVEL - blk,
+                      "init": fp.page.header().upper != 0, "next": fp.next_slot,
+                      "slot0": fp.get_avail(0), "top": fp.node(0)})
+    nodes = {}
+    if fsm.nblocks() >= 3:
+        bottom = fsm.peek(2)
+        for n in (0, 511, 1023, 1024, *range(2047, 2051), *range(4095, 4103)):
+            nodes[n] = bottom.node(n)
+    heap = [table.read_page(b).heap_free_space() for b in range(table.nblocks())]
+    return {"caption": caption, "pages": pages, "nodes": nodes, "heap": heap,
+            "path": path or [], "chosen": chosen, "leaf0": NON_LEAF_NODES_PER_PAGE, "pg": pg}
+
+
+def cmd_trace_fsm(args):
+    """Frames for lesson 4's figure, from the recorded fixture."""
+    from .fsm import avail_to_cat, needed_to_cat
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+    frames = []
+
+    def step(event, table, info):
+        if event == "row" and info["tid"] == (1, 1):
+            free = table.read_page(0).heap_free_space()
+            frames.append(fsm_frame(table, (
+                f"Row {info['n']} of the INSERT does not fit in block 0, which has {free} bytes"
+                f" left. The INSERT records that, category {free} / 32 ="
+                f" {avail_to_cat(free)}, which creates the map: three pages, of which the"
+                f" bottom one (block 2) and the root (block 0) are initialized when read."
+                f" No page has category {needed_to_cat(232)} (232 bytes), so the table"
+                f" grows to block 1.")))
+        elif event == "row" and info["last"]:
+            frames.append(fsm_frame(table, (
+                f"After all {info['n']} rows: blocks 0-6 were each recorded as they"
+                f" filled, with category 4. Block 7 was never recorded, and nothing above"
+                f" the bottom page knows of any of them: block 1 of the map is still all"
+                f" zeros.")))
+        elif event == "vacuum":
+            frames.append(fsm_frame(table, (
+                "DELETE empties block 2 and half of block 5; VACUUM records the free space"
+                " of every page (8164 bytes: category 255; 4084: 127; 2972: 92), then fills"
+                " in the pages above and resets every fp_next_slot to 0.")))
+        elif event == "single":
+            bottom, tid = info["visits"][-1], info["tid"]
+            if 0 in bottom["path"]:
+                how = (f"starts at fp_next_slot {bottom['start']}, past block 7. Nothing to"
+                       f" its right has room, so the climb wraps around to the root (node 0)"
+                       f" and the way down, left first, leads to slot {bottom['slot']}.")
+            else:
+                how = (f"starts at fp_next_slot {bottom['start']}, climbs until a node has 8"
+                       f" or more, and goes down, left first, to slot {bottom['slot']}.")
+            frames.append(fsm_frame(table, (
+                f"A new session inserts ({info['row'][0]}, ...), 232 bytes: category 8. Slot 0"
+                f" of the root and middle pages leads down; the bottom page {how} The row"
+                f" lands at ({tid[0]},{tid[1]}) and fp_next_slot becomes"
+                f" {bottom['slot'] + 1}. The map still says what VACUUM saw."),
+                path=bottom["path"], chosen=bottom["slot"],
+                pg={"ctid": info["ins"]["ctid"], "tinypg": list(tid)}))
+
+    with tempfile.TemporaryDirectory() as d:
+        replay_fsm(fixture, d, step)
+    head = {"source": f"python3 -m tinypg trace-fsm {args.fixture}"}
+    print(json.dumps(head)[:-1] + ', "frames": [')
+    print(",\n".join(json.dumps(f) for f in frames))
+    print("]}")
+
+
+def cmd_fsm(args):
+    """Print an _fsm file's pages as pageinspect's fsm_page_contents() does:
+    every non-zero node, then fp_next_slot."""
+    from .fsm import FSMPage, FSM_ROOT_LEVEL, NODES_PER_PAGE, logical_to_physical
+    with open(args.file, "rb") as f:
+        raw = f.read()
+    names = {logical_to_physical((level, 0)): f"level {level}"
+             for level in range(FSM_ROOT_LEVEL + 1)}
+    for blkno in range(len(raw) // BLCKSZ):
+        fp = FSMPage(Page(raw[blkno * BLCKSZ:(blkno + 1) * BLCKSZ]))
+        if fp.page.header().upper == 0:
+            print(f"block {blkno} ({names.get(blkno, 'page')}): all zeros")
+            continue
+        nodes = [f"{n}: {fp.node(n)}" for n in range(NODES_PER_PAGE) if fp.node(n)]
+        print(f"block {blkno} ({names.get(blkno, 'page')}): " + ", ".join(nodes)
+              + f"; fp_next_slot: {fp.next_slot}")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="python3 -m tinypg")
     sub = p.add_subparsers(required=True)
@@ -458,6 +647,9 @@ def main(argv=None):
     s.add_argument("--toast", help="the table's TOAST relation file, to read"
                    " out-of-line values")
     s.set_defaults(run=cmd_inspect)
+    s = sub.add_parser("fsm", help="print a free space map file's non-zero nodes")
+    s.add_argument("file")
+    s.set_defaults(run=cmd_fsm)
     s = sub.add_parser("trace", help="page state after each recorded INSERT, as JSON")
     s.add_argument("fixture")
     s.add_argument("--inserts", type=int, default=5)
@@ -474,5 +666,8 @@ def main(argv=None):
     s.add_argument("fixture")
     s.add_argument("rows", nargs="+", help="TABLE or TABLE:N, the Nth row inserted")
     s.set_defaults(run=cmd_trace_toast)
+    s = sub.add_parser("trace-fsm", help="lesson 4's free space map steps, as JSON")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_trace_fsm)
     args = p.parse_args(argv)
     args.run(args)

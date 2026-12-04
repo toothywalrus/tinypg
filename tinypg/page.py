@@ -32,6 +32,11 @@ SIZE_OF_ITEM_ID = ITEM_ID.size                  # 4
 
 LP_UNUSED, LP_NORMAL, LP_REDIRECT, LP_DEAD = 0, 1, 2, 3
 
+# pd_flags
+PD_HAS_FREE_LINES = 0x0001   # some line pointer is LP_UNUSED (a hint)
+PD_PAGE_FULL = 0x0002
+PD_ALL_VISIBLE = 0x0004      # every tuple is visible to everyone (VACUUM sets it)
+
 
 class PageHeader(NamedTuple):
     lsn: int
@@ -112,23 +117,48 @@ class Page:
         h = self.header()
         return max(0, h.upper - h.lower - SIZE_OF_ITEM_ID)
 
-    def add_item(self, item, max_items=None):
-        """PageAddItem() for the case tinypg needs so far: append.
+    def heap_free_space(self):
+        """PageGetHeapFreeSpace(): free_space(), or 0 when the page already
+        has as many line pointers as a heap page may and none is unused."""
+        space = self.free_space()
+        if space > 0 and max_items_reached(self):
+            space = 0
+        return space
 
-        The new line pointer goes at pd_lower, the item just below pd_upper.
-        Returns the item's offset number. tinypg never deletes, so there are
-        no unused line pointers to recycle yet.
-        """
+    def add_item(self, item, max_items=None):
+        """PageAddItem(): the new item goes just below pd_upper. Its line
+        pointer is the first unused one if the page says it has one
+        (PD_HAS_FREE_LINES), else a new one at pd_lower. Returns the item's
+        offset number."""
         h = self.header()
-        offnum = self.max_offset() + 1
+        limit = self.max_offset() + 1
+        offnum = limit
+        if h.flags & PD_HAS_FREE_LINES:
+            offnum = next((n for n in range(1, limit)
+                           if self.item_id(n).flags == LP_UNUSED and self.item_id(n).len == 0),
+                          limit)
+            if offnum == limit:                     # the hint was wrong
+                self.set_header(flags=h.flags & ~PD_HAS_FREE_LINES)
+                h = self.header()
         if max_items is not None and offnum > max_items:
             raise PageFull(f"page already has {max_items} items")
-        lower = h.lower + SIZE_OF_ITEM_ID
+        lower = h.lower + (SIZE_OF_ITEM_ID if offnum == limit else 0)
         upper = h.upper - maxalign(len(item))
         if lower > upper:
             raise PageFull(f"{len(item)}-byte item does not fit")
-        ITEM_ID.pack_into(self.data, h.lower,
+        ITEM_ID.pack_into(self.data, SIZE_OF_PAGE_HEADER + (offnum - 1) * SIZE_OF_ITEM_ID,
                           pack_item_id(upper, LP_NORMAL, len(item)))
         self.data[upper:upper + len(item)] = item
         self.set_header(lower=lower, upper=upper)
         return offnum
+
+
+def max_items_reached(page):
+    """MaxHeapTuplesPerPage line pointers, none of them unused."""
+    from .heaptuple import MAX_HEAP_TUPLES_PER_PAGE
+    nline = page.max_offset()
+    if nline < MAX_HEAP_TUPLES_PER_PAGE:
+        return False
+    if page.header().flags & PD_HAS_FREE_LINES:
+        return all(page.item_id(n).flags != LP_UNUSED for n in range(1, nline + 1))
+    return True

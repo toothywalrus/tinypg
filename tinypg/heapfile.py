@@ -2,16 +2,18 @@
 
 PostgreSQL keeps a table's main data in base/<database oid>/<relfilenode>,
 split into 1 GB segment files. tinypg uses a single file and reads and
-writes pages directly: there is no buffer manager, free space map or WAL
-yet. Each of those is a later lesson. A table may have a TOAST relation
-(toast.py) for values too big to keep inline.
+writes pages directly: there is no buffer manager or WAL yet. Each is a
+later lesson. Next to the file is its free space map, <path>_fsm (fsm.py),
+and a table may have a TOAST relation (toast.py) for values too big to keep
+inline.
 """
 
 import os
 
+from .fsm import MAX_HEAP_TUPLE_SIZE, FreeSpaceMap
 from .heaptuple import (MAX_HEAP_TUPLES_PER_PAGE, deform_datums, deform_tuple,
                         form_tuple, make_desc, read_header, set_ctid)
-from .page import BLCKSZ, Page, PageFull
+from .page import BLCKSZ, PD_ALL_VISIBLE, Page, maxalign
 
 
 class HeapFile:
@@ -26,6 +28,15 @@ class HeapFile:
         self.insert_desc = [a._replace(storage=a.type.storage) for a in self.desc]
         if not os.path.exists(path):
             open(path, "wb").close()          # CREATE TABLE: an empty file
+        self.fsm = FreeSpaceMap(path + "_fsm", self.nblocks)
+        self.target_block = None              # rd_targblock: where this session last inserted
+
+    def new_session(self):
+        """A new backend: PostgreSQL caches the last insert target per
+        backend (in the relation cache), so a new one starts without."""
+        self.target_block = None
+        if self.toast:
+            self.toast.heap.new_session()
 
     def nblocks(self):
         return os.path.getsize(self.path) // BLCKSZ
@@ -36,7 +47,7 @@ class HeapFile:
             return Page(f.read(BLCKSZ))
 
     def write_page(self, blkno, page):
-        with open(self.path, "r+b") as f:
+        with open(self.path, "r+b" if os.path.exists(self.path) else "w+b") as f:
             f.seek(blkno * BLCKSZ)
             f.write(page.data)
 
@@ -53,24 +64,43 @@ class HeapFile:
             tup = toast_insert(tup, self.desc, self.toast, xid, cid, trace)
         return self.put_tuple(tup, xid)
 
+    def page_for_tuple(self, length):
+        """RelationGetBufferForTuple(): a block with room for the tuple.
+
+        First the page this session last inserted into; with none, ask the
+        free space map; if it knows of nothing, try the last page. A page
+        that turns out too full is recorded in the map with what it really
+        has, and the map is asked again. When it has nothing, add a page.
+        (fillfactor is left out: tinypg's tables keep no space free.)
+        """
+        need = maxalign(length)
+        if need > MAX_HEAP_TUPLE_SIZE:
+            raise ValueError(f"row is too big: size {need}, maximum size {MAX_HEAP_TUPLE_SIZE}")
+        target = self.target_block
+        if target is None:
+            target = self.fsm.get_page_with_free_space(need)
+        if target is None and self.nblocks() > 0:
+            target = self.nblocks() - 1
+        while target is not None:
+            page = self.read_page(target)
+            free = page.heap_free_space()
+            if need <= free:
+                self.target_block = target
+                return target, page
+            target = self.fsm.record_and_get(target, free, need)
+        blkno = self.nblocks()                  # RelationAddBlocks(): one new page
+        self.write_page(blkno, Page())
+        self.target_block = blkno
+        return blkno, self.read_page(blkno)
+
     def put_tuple(self, tup, xid):
         """RelationGetBufferForTuple() and RelationPutHeapTuple(): put a
-        formed tuple on a page and return its ctid.
-
-        Like PostgreSQL with no free space map to ask, try the last page
-        and add a new one when the row does not fit there.
-        """
-        offnum = None
-        if self.nblocks() > 0:
-            blkno = self.nblocks() - 1
-            page = self.read_page(blkno)
-            try:
-                offnum = page.add_item(tup, max_items=MAX_HEAP_TUPLES_PER_PAGE)
-            except PageFull:
-                pass
-        if offnum is None:
-            blkno, page = self.nblocks(), Page()   # extend the file by one page
-            offnum = page.add_item(tup, max_items=MAX_HEAP_TUPLES_PER_PAGE)
+        formed tuple on a page and return its ctid."""
+        blkno, page = self.page_for_tuple(len(tup))
+        offnum = page.add_item(tup, max_items=MAX_HEAP_TUPLES_PER_PAGE)
+        h = page.header()
+        if h.flags & PD_ALL_VISIBLE:            # no longer true for everyone
+            page.set_header(flags=h.flags & ~PD_ALL_VISIBLE)
         # RelationPutHeapTuple(): the stored tuple's t_ctid is its own TID.
         lp = page.item_id(offnum)
         set_ctid(memoryview(page.data)[lp.off:lp.off + lp.len], blkno, offnum)
