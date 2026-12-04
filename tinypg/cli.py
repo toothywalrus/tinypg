@@ -1923,6 +1923,195 @@ def cmd_trace_xact(args):
     print(json.dumps({"frames": frames}))
     return 0
 
+
+# Lesson 10's statements as tinypg runs them: (kind, id of the row, new
+# values from old). The table's primary key is on column 1, so that column
+# is both indexed and a key.
+VERSION_STEPS = [
+    ("update", 1, lambda r: [r[0], r[1] + 10]),
+    ("update", 1, lambda r: [r[0], r[1] + 10]),
+    ("update", 2, lambda r: [20, r[1]]),
+    ("delete", 3, None),
+    ("update", 1, lambda r: [r[0], 0]),
+]
+VERSION_INDEXED, VERSION_KEYS = {0}, {0}
+
+
+def live_version(page, desc, row_id):
+    """The version of row row_id that a statement would change: its id
+    matches and no one has set its xmax (simplified: the server decides
+    with a snapshot and the commit log, lesson 12)."""
+    from .versions import HEAP_XMAX_INVALID
+    for n in range(1, page.max_offset() + 1):
+        tup = page.get_item(n)
+        h = read_header(tup)
+        if h["infomask"] & HEAP_XMAX_INVALID and deform_tuple(tup, desc)[0] == row_id:
+            return n, deform_tuple(tup, desc)
+    raise LookupError(f"no live version of id {row_id}")
+
+
+def apply_version_step(page, desc, step, spec, cid=0):
+    """One of VERSION_STEPS on page, with the recorded xid. Returns
+    (old offnum, new offnum or None, hot, key_changed)."""
+    from .heaptuple import form_tuple
+    from .versions import heap_delete, heap_update
+    kind, row_id, fn = spec
+    off, old = live_version(page, desc, row_id)
+    if kind == "delete":
+        heap_delete(page, 0, off, step["xid"], cid)
+        return off, None, False, True
+    new = fn(old)
+    changed = {i for i, (a, b) in enumerate(zip(old, new)) if a != b}
+    indexed, key = bool(changed & VERSION_INDEXED), bool(changed & VERSION_KEYS)
+    tup = form_tuple(new, desc, xmin=step["xid"], cid=cid)
+    newoff = heap_update(page, 0, off, tup, step["xid"], cid, indexed, key)
+    return off, newoff, not indexed, key
+
+
+def masked(data):
+    """A page without pd_lsn and pd_checksum: tinypg writes no WAL for
+    these steps and leaves the checksum to the write."""
+    return bytes(8) + bytes(2) + bytes(data[10:])
+
+
+def version_rows(page):
+    from .versions import flag_names
+    rows = []
+    for n in range(1, page.max_offset() + 1):
+        h = read_header(page.get_item(n))
+        rows.append({"lp": n, "xmin": h["xmin"], "xmax": h["xmax"],
+                     "ctid": f"({h['ctid'][0]},{h['ctid'][1]})",
+                     "flags": [f.removeprefix("HEAP_") for f in
+                               flag_names(h["infomask"], h["infomask2"])]})
+    return rows
+
+
+def version_visible(status):
+    """Simplified visibility for after all these transactions ended: the
+    inserter committed and the deleter or updater, if any, did not."""
+    from .versions import HEAP_XMAX_INVALID
+
+    def visible(h):
+        if status.get(h["xmin"]) != "committed":
+            return False
+        return bool(h["infomask"] & HEAP_XMAX_INVALID) or status.get(h["xmax"]) != "committed"
+    return visible
+
+
+def cmd_versions(args):
+    """Lesson 10: each recorded statement applied by tinypg to the page as
+    PostgreSQL left it before the statement, compared with the page
+    PostgreSQL had right after it; then currtid2()'s chain following."""
+    from .versions import latest_tid
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+    desc = make_desc(fixture["columns"])
+    ok = True
+    for step, spec in zip(fixture["steps"], VERSION_STEPS):
+        page = Page(bytearray.fromhex(step["before"]))
+        off, new, hot, key = apply_version_step(page, desc, step, spec)
+        what = (f"version at lp {off} gets xmax {step['xid']}" if new is None else
+                f"lp {off} -> new version at lp {new}" + (", HOT" if hot else ", not HOT")
+                + (", key changed" if key else ""))
+        print(f"{step['sql']}  (xid {step['xid']}): {what}")
+        for r in version_rows(page):
+            print(f"  {r['lp']:>2}  xmin {r['xmin']:<4} xmax {r['xmax']:<4} {r['ctid']:<6}"
+                  f"  {' '.join(r['flags'])}")
+        same = masked(page.data) == masked(bytes.fromhex(step["after"]))
+        ok &= same
+        print("  the page, pd_lsn and pd_checksum aside: "
+              + ("the same as PostgreSQL's after the statement" if same else "DIFFERENT"))
+    page = Page(bytearray.fromhex(fixture["final"]))
+    status = {int(k): v for k, v in fixture["status"].items()}
+    print("latest versions, following t_ctid from each row's first version:")
+    for tid, want in fixture["latest"].items():
+        b, o = (int(x) for x in tid.strip("()").split(","))
+        got, path = latest_tid(page, b, o, version_visible(status))
+        same = list(got) == want
+        ok &= same
+        print(f"  {tid}: path {' -> '.join(map(str, path))}, latest ({got[0]},{got[1]})"
+              f"; PostgreSQL's currtid2() said ({want[0]},{want[1]})")
+    return 0 if ok else 1
+
+
+
+def cmd_trace_versions(args):
+    """Lesson 10's figure: the heap page through the recorded statements.
+    Frames alternate between a statement as tinypg applies it and the page
+    as the server's SELECT after it left it (recorded: the hint bits are
+    lesson 12's). The last frames follow t_ctid from each row's first
+    version, as heap_get_latest_tid() does."""
+    from .versions import latest_tid
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+    desc = make_desc(fixture["columns"])
+    frames = []
+
+    def rows(page, changed=(), path=()):
+        out = []
+        for r in version_rows(page):
+            tup = page.get_item(r["lp"])
+            r["row"] = ", ".join(map(str, deform_tuple(tup, desc)))
+            if r["lp"] in changed:
+                r["c"] = changed[r["lp"]]
+            if r["lp"] in path:
+                r["path"] = True
+            out.append(r)
+        return out
+
+    def frame(caption, page, changed=(), path=(), same=None):
+        frames.append({"caption": caption, "rows": rows(page, dict(changed), path),
+                       "prune_xid": page.header().prune_xid, "same": same})
+
+    frame("INSERT INTO accounts VALUES (1, 100), (2, 200), (3, 300): three versions, each"
+          f" with xmin {fixture['insert_xid']}, xmax 0 (and XMAX_INVALID: no one has deleted"
+          " it) and a t_ctid pointing at itself.", Page(bytearray.fromhex(fixture["inserted"])))
+    for i, (step, spec) in enumerate(zip(fixture["steps"], VERSION_STEPS)):
+        before = Page(bytearray.fromhex(step["before"]))
+        frame(("SELECT * FROM accounts" if i == 0 else "The SELECT after it") +
+              " (recorded: PostgreSQL's page): readers set hint bits such as XMIN_COMMITTED"
+              " on the versions they check (lesson 12). tinypg starts the next statement from"
+              " this page.", before)
+        page = Page(bytearray.fromhex(step["before"]))
+        off, new, hot, key = apply_version_step(page, desc, step, spec)
+        same = masked(page.data) == masked(bytes.fromhex(step["after"]))
+        if new is None:
+            what = (f"lp {off} gets xmax {step['xid']} and KEYS_UPDATED; its t_ctid stays"
+                    " pointing at itself. Nothing is removed.")
+        else:
+            what = (f"lp {off} gets xmax {step['xid']} and a t_ctid pointing at the new"
+                    f" version, lp {new}, whose xmin is {step['xid']}. "
+                    + ("HOT: no indexed column changed and the new version is on the same"
+                       " page, so the old one is HOT_UPDATED and the new one ONLY_TUPLE."
+                       if hot else "Not HOT: the indexed column id changed, and it is the"
+                       " primary key, so the old version also gets KEYS_UPDATED."))
+        tail = " The transaction then rolls back: nothing on the page changes." \
+            if not step["commit"] else ""
+        frame(f"{step['sql']} (xid {step['xid']}): {what}{tail} PostgreSQL's page after the"
+              " statement: " + ("the same, pd_lsn and pd_checksum aside." if same
+                                else "DIFFERENT."),
+              page, {off: "old", **({new: "new"} if new else {})}, same=same)
+    page = Page(bytearray.fromhex(fixture["final"]))
+    status = {int(k): v for k, v in fixture["status"].items()}
+    frame("After the last SELECT (recorded): xid 669 aborted, so its version at lp 7 has"
+          " XMIN_INVALID and lp 5's xmax 669 has XMAX_INVALID. lp 5 is still row 1's"
+          " current version.", page)
+    for tid, want in fixture["latest"].items():
+        b, o = (int(x) for x in tid.strip("()").split(","))
+        got, path = latest_tid(page, b, o, version_visible(status))
+        seen = version_visible(status)(read_header(page.get_item(got[1])))
+        frame(f"Following t_ctid from {tid}: " + " -> ".join(f"lp {n}" for n in path)
+              + (f". The last version on the chain visible after all six transactions is"
+                 f" ({got[0]},{got[1]})" if seen else
+                 ". No version on the chain is visible (the row was deleted), so the"
+                 f" result is the tid it started from, ({got[0]},{got[1]})")
+              + f"; PostgreSQL's currtid2() said ({want[0]},{want[1]})."
+              + (" lp 5's xmax is marked invalid, so the chain ends there." if o == 1 else ""),
+              page, path=path)
+    print(json.dumps({"frames": frames}))
+    return 0
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="python3 -m tinypg")
     sub = p.add_subparsers(required=True)
@@ -1982,6 +2171,12 @@ def main(argv=None):
     s = sub.add_parser("trace-xact", help="lesson 9's sessions and commit log, as JSON")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_trace_xact)
+    s = sub.add_parser("versions", help="lesson 10: UPDATE and DELETE against PostgreSQL's pages")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_versions)
+    s = sub.add_parser("trace-versions", help="lesson 10's page through its statements, as JSON")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_trace_versions)
     s = sub.add_parser("trace-wal", help="lesson 6's WAL steps, as JSON")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_trace_wal)
