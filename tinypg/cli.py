@@ -1137,6 +1137,258 @@ def compare_checkpoint_fixture(fixture):
     return bad
 
 
+# ---- lesson 8: crash recovery ----
+
+def replay_recovery(fixture, key, d, torn=False, on_step=None):
+    """Lesson 8's fixture: one crash's pg_control, the table's file and the
+    WAL from the redo point on, as the server left them; recovery runs
+    through a pool with checksums on. torn: block 1 as the script tore it
+    in a copy of the data directory (crash 2). Returns the Recovery, or
+    raises what recovery raised."""
+    from .bufmgr import FileSmgr, RelFileLocator, SharedBuffers
+    from .recovery import recover
+    c = fixture[key]
+    data = bytearray.fromhex(c["file"])
+    if torn:
+        data[BLCKSZ:2 * BLCKSZ] = bytes.fromhex(c["torn"])
+    path = os.path.join(d, "rel")
+    with open(path, "wb") as f:
+        f.write(data)
+    pool = SharedBuffers(16, FileSmgr(), data_checksums=True)
+    pool.smgr.register(RelFileLocator(*c["locator"]), path)
+    wal, base = bytes.fromhex(c["wal"]), c["wal_start"]
+
+    def get(pos, n):
+        assert base <= pos and pos + n <= base + len(wal), "outside the recorded WAL"
+        return wal[pos - base:pos - base + n]
+    return recover(pool, bytes.fromhex(c["control"]), get, fixture["seg_size"], on_step)
+
+
+def step_text(step, c):
+    """One line of `recover`'s output for a replayed record."""
+    from .recovery import DONE, NEEDS_REDO, NOTFOUND, RESTORED
+    from .wal import lsn_text
+    r = step.record
+    head = f"  {lsn_text(r.start)}  {record_kind(r):22} xid {r.xid:<4}"
+    if not step.blocks:
+        return f"{head} {step.note}"
+    parts = []
+    for block, action, before, after in step.blocks:
+        where = f"block {block['block']}"
+        if action == RESTORED:
+            parts.append(f"{where}: image restored, the file's page not read; pd_lsn now"
+                         f" {lsn_text(after)}")
+        elif action == NEEDS_REDO:
+            parts.append(f"{where}: pd_lsn {lsn_text(before)} < record end {lsn_text(r.end)},"
+                         f" so redo ({step.note}); pd_lsn now {lsn_text(after)}")
+        elif action == DONE:
+            parts.append(f"{where}: pd_lsn {lsn_text(before)} >= record end {lsn_text(r.end)},"
+                         f" so already on the page: nothing done")
+        elif action == NOTFOUND:
+            parts.append(f"{where}: not in the file: nothing done")
+    return f"{head} " + "; ".join(parts)
+
+
+def cmd_recover(args):
+    """Crash recovery over a crash recorded in lesson 8's fixture, compared
+    with the pages PostgreSQL's own recovery wrote."""
+    from .bufmgr import InvalidPage
+    from .checksum import page_is_verified
+    from .recovery import read_control
+    from .wal import lsn_text
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+    c = fixture[args.crash]
+    ctl = read_control(bytes.fromhex(c["control"]))
+    print(f"pg_control: {ctl.state_name}; latest checkpoint at {lsn_text(ctl.checkpoint)},"
+          f" its redo point {lsn_text(ctl.checkpoint_copy.redo)}; CRC"
+          f" {'checks out' if ctl.crc_ok else 'WRONG'}")
+    bad = 0
+    runs = [(True, "the copy with block 1 torn"), (False, "the data directory itself")] \
+        if "torn" in c else [(False, None)]
+    for torn, title in runs:
+        if title:
+            print(f"\n{title}:")
+        data = bytearray.fromhex(c["file"])
+        if torn:
+            data[BLCKSZ:2 * BLCKSZ] = bytes.fromhex(c["torn"])
+        for b in range(len(data) // BLCKSZ):
+            ok, computed, stored = page_is_verified(data[b * BLCKSZ:(b + 1) * BLCKSZ], b)
+            print(f"block {b} in the file: pd_lsn {lsn_text(page_lsn_of(data, b))},"
+                  + (" checksum checks out" if ok else
+                     f" checksum fails (computed {computed}, stored {stored})"))
+        print(f"redo starts at {lsn_text(ctl.checkpoint_copy.redo)}")
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                r = replay_recovery(fixture, args.crash, d, torn,
+                                    lambda rec, step: print(step_text(step, c)))
+            except InvalidPage as e:
+                print(f"  {lsn_text(e.record.start)}  {record_kind(e.record):22} xid"
+                      f" {e.record.xid:<4} FATAL: {e}")
+                print("recovery fails; PostgreSQL's did too" if torn else "recovery fails")
+                bad += not torn
+                continue
+            res = r.result
+            print(f"end of the log: {res.why}")
+            print(f"redo done at {lsn_text(res.last)}")
+            print("the end-of-recovery checkpoint wrote: "
+                  + (", ".join(f"block {t.block}" for t in res.written) or "nothing"))
+            print("commit records for xids " + ", ".join(map(str, r.committed)))
+            with open(os.path.join(d, "rel"), "rb") as f:
+                mine = f.read()
+        theirs = bytes.fromhex(c["after"])
+        for b in range(len(theirs) // BLCKSZ):
+            m, t = mine[b * BLCKSZ:(b + 1) * BLCKSZ], theirs[b * BLCKSZ:(b + 1) * BLCKSZ]
+            same = m == t
+            bad += not same
+            print(f"block {b} afterwards: {'the same as' if same else 'DIFFERENT from'}"
+                  f" PostgreSQL's after its recovery (pd_lsn {lsn_text(page_lsn_of(mine, b))},"
+                  f" pd_checksum {signed16(int.from_bytes(m[8:10], 'little'))})")
+    print("every page the same" if not bad else f"{bad} differences")
+    if bad:
+        raise SystemExit(1)
+
+
+def cmd_trace_recovery(args):
+    """Lesson 8's figure: both crashes replayed record by record. Each
+    frame has the log from the redo point (records with what replay did to
+    them so far), the table's block 1 as the crash left it in the file, and
+    as it is in tinypg's buffer after the record."""
+    from .checksum import page_is_verified
+    from .heaptuple import read_header
+    from .page import LP_NORMAL
+    from .recovery import NEEDS_REDO, RESTORED
+    from .wal import lsn_text, page_lsn
+    import struct
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+    cols = fixture["columns"]
+
+    def tuples(page, old=None):
+        out = []
+        p = Page(page)
+        for off in range(1, p.max_offset() + 1):
+            lp = p.item_id(off)
+            if lp.flags != LP_NORMAL:
+                continue
+            tup = p.get_item(off)
+            h = read_header(tup)
+            vals = deform_tuple(tup, cols)
+            text = vals[1] if len(vals[1]) <= 16 else f"{vals[1][:4]}... ({len(vals[1])} chars)"
+            e = {"lp": off, "xmin": h["xmin"], "cid": h["cid"], "row": f"{vals[0]}, '{text}'"}
+            if old is not None and (off > len(old) or old[off - 1] != (h["xmin"], h["cid"])):
+                e["c"] = "new"
+            out.append(e)
+        return out
+
+    def keys(page):
+        p = Page(page)
+        return [(read_header(p.get_item(o))["xmin"], read_header(p.get_item(o))["cid"])
+                for o in range(1, p.max_offset() + 1)]
+
+    labels = {"CHECKPOINT_REDO": "REDO", "RUNNING_XACTS": "xacts", "CHECKPOINT_ONLINE": "CKPT",
+              "COMMIT": "commit"}
+    frames = []
+    for key, torn_title in (("crash1", "crash 1, full_page_writes on"),
+                            ("crash2", "crash 2, full_page_writes off")):
+        c = fixture[key]
+        data = bytes.fromhex(c["file"])
+        filepage = data[BLCKSZ:2 * BLCKSZ]
+        ok, computed, stored = page_is_verified(filepage, 1)
+        file_panel = {"lsn": lsn_text(page_lsn(filepage)), "ok": ok,
+                      "tuples": tuples(filepage) if ok else None}
+        steps = []
+        with tempfile.TemporaryDirectory() as d:
+            def on_step(r, step):
+                buf = r.pool.table.get(next((t for t in r.pool.table if t.block == 1), None))
+                page = bytes(r.pool.blocks[buf]) if buf is not None else None
+                steps.append((step, page))
+            r = replay_recovery(fixture, key, d, False, on_step)
+            with open(os.path.join(d, "rel"), "rb") as fh:
+                written = fh.read()[BLCKSZ:2 * BLCKSZ]
+        recs = []
+        for step, _ in steps:
+            rec = step.record
+            kind = record_kind(rec).split()[-1]
+            label = "insert" if rec.rmid == 10 else labels.get(kind, kind)
+            recs.append({"lsn": lsn_text(rec.start), "label": label,
+                         "kind": "commit" if kind == "COMMIT" else
+                                 "ours" if rec.rmid == 10 else "other"})
+        # label inserts with the row they insert, read from the replayed page
+        last_page = steps[-1][1]
+        for (step, _), rr in zip(steps, recs):
+            if step.record.rmid == 10:
+                off = struct.unpack_from("<H", step.record.main)[0]
+                vals = deform_tuple(Page(last_page).get_item(off), cols)
+                rr["label"] = f"row {vals[0]}"
+        end = {"lsn": lsn_text(r.result.end), "why": r.result.why}
+        frames.append({"caption": (
+            f"{torn_title.capitalize()}. pg_control says the last checkpoint's redo point is"
+            f" {lsn_text(r.result.redo)}, so replay starts there. Block 1 of the table, in the file"
+            f" as the crash left it: " + (
+                f"torn, as the script made it: its checksum fails (computed {computed}, stored"
+                f" {stored})." if not ok else
+                f"written by the eviction, pd_lsn {file_panel['lsn']}; its checksum checks out.")),
+            "crash": torn_title, "records": recs, "current": -1, "done": 0, "end": end,
+            "file": file_panel, "buffer": None, "decision": ""})
+        prev_keys = None
+        for i, (step, page) in enumerate(steps):
+            rec = step.record
+            rs = [dict(x) for x in recs]
+            for j in range(i + 1):
+                st = steps[j][0]
+                rs[j]["action"] = (st.blocks[0][1] if st.blocks else "none")
+            buf = None
+            if page is not None:
+                buf = {"lsn": lsn_text(page_lsn(page)), "tuples": tuples(page, prev_keys)}
+                prev_keys = keys(page)
+            if step.blocks:
+                _, action, before, after = step.blocks[0]
+                if action == RESTORED:
+                    dec = (f"The record carries an image of block 1. It is restored whatever the"
+                           f" file holds, without reading it, and pd_lsn set to the record's end,"
+                           f" {lsn_text(after)}.")
+                elif action == NEEDS_REDO:
+                    dec = (f"pd_lsn {lsn_text(before)} is older than the record's end"
+                           f" {lsn_text(rec.end)}: the change is applied ({step.note}), with"
+                           f" t_cid {FIRST_CID} and t_xmin {rec.xid}; pd_lsn becomes"
+                           f" {lsn_text(after)}.")
+                else:
+                    dec = (f"pd_lsn {lsn_text(before)} is not older than the record's end"
+                           f" {lsn_text(rec.end)}: the page already has this change; nothing"
+                           f" is done.")
+            else:
+                dec = step.note[0].upper() + step.note[1:] + "."
+            frames.append({"caption": f"{record_kind(rec)} at {lsn_text(rec.start)}"
+                           + (f", xid {rec.xid}" if rec.xid else "") + ". " + dec,
+                           "crash": torn_title, "records": rs, "current": i, "done": i + 1,
+                           "end": end, "file": file_panel, "buffer": buf, "decision": ""})
+        same = written == bytes.fromhex(c["after"])[BLCKSZ:2 * BLCKSZ]
+        ok_w = page_is_verified(written, 1)[0]
+        rs = [dict(x, action=(st.blocks[0][1] if st.blocks else "none"))
+              for x, (st, _) in zip(recs, steps)]
+        frames.append({"caption": (
+            f"At {end['lsn']} there is no next record: {end['why']}. Redo is done at"
+            f" {lsn_text(r.result.last)}. The end-of-recovery checkpoint writes block 1 to the file"
+            f" with a new checksum" + (": the same 8192 bytes as PostgreSQL's recovery wrote."
+                                       if same else ", DIFFERENT from what PostgreSQL's"
+                                       " recovery wrote.")),
+            "crash": torn_title, "records": rs, "current": len(recs), "done": len(recs),
+            "end": end, "file": {"lsn": lsn_text(page_lsn(written)), "ok": ok_w,
+                                 "tuples": tuples(written), "written": True},
+            "buffer": {"lsn": lsn_text(page_lsn(steps[-1][1])), "tuples": tuples(steps[-1][1])},
+            "decision": ""})
+    print(json.dumps({"frames": frames}, indent=1))
+
+
+FIRST_CID = 0
+
+
+def page_lsn_of(data, b):
+    from .wal import page_lsn
+    return page_lsn(data[b * BLCKSZ:(b + 1) * BLCKSZ])
+
+
 def cmd_compare(args):
     with open(args.fixture) as f:
         fixture = json.load(f)
@@ -1517,6 +1769,13 @@ def main(argv=None):
     s = sub.add_parser("trace-checkpoint", help="lesson 7's steps, as JSON")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_trace_checkpoint)
+    s = sub.add_parser("recover", help="lesson 8: crash recovery of a recorded crash")
+    s.add_argument("fixture")
+    s.add_argument("crash", choices=["crash1", "crash2"])
+    s.set_defaults(run=cmd_recover)
+    s = sub.add_parser("trace-recovery", help="lesson 8's replay, as JSON")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_trace_recovery)
     s = sub.add_parser("trace-wal", help="lesson 6's WAL steps, as JSON")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_trace_wal)

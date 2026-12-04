@@ -162,6 +162,30 @@ class Page:
         return offnum
 
 
+def add_item_at(page, item, offnum):
+    """PageAddItem() with overwrite, as redo calls it: the item goes at
+    offset number offnum, which must be the next new line pointer or an
+    unused one. Returns None, as PageAddItem() returns InvalidOffsetNumber
+    (after a WARNING), when it can't."""
+    limit = page.max_offset() + 1
+    if offnum > limit:
+        return None                     # "specified item offset is too large"
+    if offnum < limit:
+        lp = page.item_id(offnum)
+        if lp.flags != LP_UNUSED or lp.len != 0:
+            return None                 # "will not overwrite a used ItemId"
+    h = page.header()
+    lower = h.lower + (SIZE_OF_ITEM_ID if offnum == limit else 0)
+    upper = h.upper - maxalign(len(item))
+    if lower > upper:
+        return None
+    ITEM_ID.pack_into(page.data, SIZE_OF_PAGE_HEADER + (offnum - 1) * SIZE_OF_ITEM_ID,
+                      pack_item_id(upper, LP_NORMAL, len(item)))
+    page.data[upper:upper + len(item)] = item
+    page.set_header(lower=lower, upper=upper)
+    return offnum
+
+
 def max_items_reached(page):
     """MaxHeapTuplesPerPage line pointers, none of them unused."""
     from .heaptuple import MAX_HEAP_TUPLES_PER_PAGE

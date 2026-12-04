@@ -64,3 +64,21 @@ def page_set_checksum(page, blkno):
     A new (all-zero) page gets none."""
     if any(page[:24]):
         struct.pack_into("<H", page, PD_CHECKSUM_OFFSET, pg_checksum_page(page, blkno))
+
+
+PD_VALID_FLAG_BITS = 0x0007
+
+
+def page_is_verified(page, blkno, data_checksums=True):
+    """PageIsVerified(), as a buffer read calls it: (ok, computed, stored).
+    A page is accepted if its checksum (when checksums are on) matches and
+    its header looks sane, or if it is all zeros."""
+    flags, lower, upper, special = struct.unpack_from("<HHHH", page, 10)
+    stored, = struct.unpack_from("<H", page, PD_CHECKSUM_OFFSET)
+    computed = pg_checksum_page(page, blkno) if data_checksums else stored
+    if any(page[:24]):                                   # not PageIsNew()
+        sane = (flags & ~PD_VALID_FLAG_BITS == 0 and lower <= upper <= special <= BLCKSZ
+                and special % 8 == 0)
+        if sane and computed == stored:
+            return True, computed, stored
+    return not any(page), computed, stored

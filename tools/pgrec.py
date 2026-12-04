@@ -110,3 +110,69 @@ def tables(text):
                 j += 1
             out.append(rows)
     return out
+
+
+class Cluster:
+    """A throwaway PostgreSQL cluster of the recorder's own, for lessons
+    that crash the server or need a history nobody else writes to:
+    initdb in DIR/data with data checksums, C locale and UTF8, started on
+    PORT with its socket in DIR and no TCP. settings are passed to the
+    postmaster with -c. Its log is DIR/server.log, with an empty
+    log_line_prefix so that its lines carry no time or process ID.
+
+    use() points PGHOST, PGPORT, PGUSER and PGDATABASE at it, so that
+    psql() and value() talk to it."""
+
+    def __init__(self, workdir, port, settings=None, bindir=None):
+        self.dir = os.path.abspath(workdir)
+        self.data = os.path.join(self.dir, "data")
+        self.log = os.path.join(self.dir, "server.log")
+        self.port = port
+        self.bin = bindir or ""
+        self.settings = {"listen_addresses": "", "log_line_prefix": "",
+                         "unix_socket_directories": self.dir, **(settings or {})}
+
+    def tool(self, name):
+        return os.path.join(self.bin, name) if self.bin else name
+
+    def initdb(self):
+        import shutil
+        if os.path.exists(self.dir):
+            shutil.rmtree(self.dir)
+        os.makedirs(self.dir)
+        subprocess.run([self.tool("initdb"), "-D", self.data, "-U", "postgres", "--locale=C",
+                        "-E", "UTF8", "--data-checksums"], check=True, capture_output=True)
+
+    def options(self, data=None, port=None, socket=None):
+        s = dict(self.settings, port=str(port or self.port))
+        if socket:
+            s["unix_socket_directories"] = socket
+        return " ".join(f"-c {k}='{v}'" for k, v in s.items())
+
+    def log_size(self):
+        return os.path.getsize(self.log) if os.path.exists(self.log) else 0
+
+    def log_since(self, offset, path=None):
+        with open(path or self.log) as f:
+            f.seek(offset)
+            return f.read()
+
+    def start(self, data=None, port=None, log=None, socket=None, check=True):
+        """pg_ctl start -w; returns pg_ctl's exit status."""
+        run = subprocess.run([self.tool("pg_ctl"), "-D", data or self.data, "-l", log or self.log,
+                              "-o", self.options(port=port, socket=socket), "-w", "start"],
+                             capture_output=True, text=True)
+        if check and run.returncode != 0:
+            sys.exit(f"pg_ctl start failed:\n{run.stdout}{run.stderr}")
+        return run.returncode
+
+    def stop(self, mode="fast", data=None):
+        """pg_ctl stop; returns what it printed, as a shell record would."""
+        cmd = f"pg_ctl -D . stop -m {mode}"
+        run = subprocess.run([self.tool("pg_ctl"), "-D", data or self.data, "stop", "-m", mode],
+                             capture_output=True, text=True, check=True)
+        return f"$ {cmd}\n{run.stdout}"
+
+    def use(self, database="postgres"):
+        os.environ.update(PGHOST=self.dir, PGPORT=str(self.port), PGUSER="postgres",
+                          PGDATABASE=database)

@@ -134,6 +134,11 @@ class WouldWait(Exception):
     would sleep until it is released. tinypg has nobody to release it."""
 
 
+class InvalidPage(Exception):
+    """A page read from its file failed PageIsVerified(): ReadBuffer()
+    reports "invalid page in block N of relation ..." as an ERROR."""
+
+
 class FileSmgr:
     """The storage manager's part tinypg needs: each relation is one file
     per fork, <path><suffix>, registered under its RelFileLocator."""
@@ -388,24 +393,48 @@ class Backend:
             del self.private[buf_id]
             self.pool.descs[buf_id].state -= BUF_REFCOUNT_ONE
 
-    def read_buffer(self, rel, fork, block):
+    def read_buffer(self, rel, fork, block, zero=False):
         """ReadBuffer(): the buffer holding the page, pinned. A hit pins the
         buffer the table points at; a miss takes a victim, gives it the new
-        tag with usage count 1, and reads the page into it."""
+        tag with usage count 1, and reads the page into it. With checksums
+        on, a page read from the file must pass PageIsVerified().
+
+        zero is RBM_ZERO_AND_LOCK, which redo uses when it will overwrite
+        the page anyway: nothing is read (a miss gets a zeroed buffer, and a
+        file too short is extended with zeros), and the buffer is returned
+        exclusively locked."""
+        from .checksum import page_is_verified
         pool = self.pool
         tag = BufferTag(rel.spc, rel.db, rel.rel, fork, block)
         buf_id = pool.table.get(tag)                     # BufTableLookup()
         if buf_id is not None:
             self.pin(buf_id)
             pool.stats["hit"] += 1
+            if zero:
+                self.lock(buf_id, EXCLUSIVE)
             return buf_id
         buf = pool.get_victim_buffer(self)               # BufferAlloc()
+        if zero:
+            n = pool.smgr.nblocks(rel, fork)
+            if block >= n:
+                pool.smgr.zeroextend(rel, fork, n, block + 1 - n)
+            data = bytes(BLCKSZ)
+        else:
+            data = pool.smgr.read(tag)                   # the read itself
+            ok, computed, stored = page_is_verified(data, block, pool.data_checksums)
+            if not ok:
+                self.unpin(buf.buf_id)
+                raise InvalidPage(f"page verification failed, calculated checksum {computed}"
+                                  f" but expected {stored}; invalid page in block {block}"
+                                  f" of relation {rel.spc}/{rel.db}/{rel.rel}")
         pool.table[tag] = buf.buf_id
         buf.tag = tag
         buf.state |= BM_TAG_VALID | BUF_USAGECOUNT_ONE | BM_PERMANENT
-        pool.blocks[buf.buf_id][:] = pool.smgr.read(tag)  # the read itself
+        pool.blocks[buf.buf_id][:] = data
         buf.state |= BM_VALID
         pool.stats["read"] += 1
+        if zero:
+            self.lock(buf.buf_id, EXCLUSIVE)
         return buf.buf_id
 
     def extend(self, rel, fork):

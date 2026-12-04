@@ -411,6 +411,47 @@ def read_record(get, start, seg_size=DEFAULT_SEGMENT_SIZE):
     return Record(start, end, tot, xid, prev, info, rmid, crc, ok, blocks, main, rec, crossed)
 
 
+class InvalidRecord(Exception):
+    """XLogReadRecord() found no valid record where it looked. In crash
+    recovery that is where the log ends. The messages are PostgreSQL's."""
+
+
+RM_MAX_BUILTIN_ID = 21             # RM_LOGICALMSG_ID in 19
+RM_MIN_CUSTOM_ID = 128
+
+
+def read_next_record(get, start, prev, seg_size=DEFAULT_SEGMENT_SIZE):
+    """XLogReadRecord() reading forward: the record at start, which must
+    name prev as the record before it (prev None: a first read, at a
+    position from elsewhere, where xl_prev need only be smaller). The page
+    it starts on must have a WAL page header for its own address; the
+    header is checked as ValidXLogRecordHeader() checks it, then the CRC.
+    Raises InvalidRecord."""
+    addr = start - start % XLOG_BLCKSZ
+    magic, _, _, pageaddr, _ = PAGE_HEADER.unpack(get(addr, SIZE_OF_SHORT_PHD))
+    if magic != XLOG_PAGE_MAGIC:
+        raise InvalidRecord(f"invalid magic number {magic:04X} at {lsn_text(addr)}")
+    if pageaddr != addr:
+        raise InvalidRecord(f"unexpected pageaddr {lsn_text(pageaddr)} at {lsn_text(addr)}")
+    tot, = struct.unpack("<I", get(start, 4))
+    if tot < SIZE_OF_XLOG_RECORD:
+        raise InvalidRecord(f"invalid record length at {lsn_text(start)}:"
+                            f" expected at least {SIZE_OF_XLOG_RECORD}, got {tot}")
+    try:
+        r = read_record(get, start, seg_size)
+    except AssertionError as e:        # a page it runs on to isn't its continuation
+        raise InvalidRecord(str(e)) from None
+    if not (r.rmid <= RM_MAX_BUILTIN_ID or r.rmid >= RM_MIN_CUSTOM_ID):
+        raise InvalidRecord(f"invalid resource manager ID {r.rmid} at {lsn_text(start)}")
+    if (r.prev != prev) if prev is not None else not r.prev < start:
+        raise InvalidRecord(f"record with incorrect prev-link {lsn_text(r.prev)}"
+                            f" at {lsn_text(start)}")
+    if not r.crc_ok:
+        raise InvalidRecord("incorrect resource manager data checksum in record at"
+                            f" {lsn_text(start)}")
+    return r
+
+
 def next_start(end, seg_size=DEFAULT_SEGMENT_SIZE):
     """Where the record after one ending at end begins."""
     return end + page_header_size(end, seg_size) if end % XLOG_BLCKSZ == 0 else end
