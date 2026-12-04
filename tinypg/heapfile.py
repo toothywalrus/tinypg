@@ -1,15 +1,18 @@
 """A table: one file of BLCKSZ-byte pages, block 0 first.
 
 PostgreSQL keeps a table's main data in base/<database oid>/<relfilenode>,
-split into 1 GB segment files. tinypg uses a single file and reads and
-writes pages directly: there is no buffer manager or WAL yet. Each is a
-later lesson. Next to the file is its free space map, <path>_fsm (fsm.py),
-and a table may have a TOAST relation (toast.py) for values too big to keep
-inline.
+split into 1 GB segment files. tinypg uses a single file. Without a buffer
+pool it reads and writes pages directly; with one (bufmgr.py, lesson 5)
+every page is read into a shared buffer, pinned and locked there, changed
+in place and marked dirty, and reaches the file when the buffer is written.
+Next to the file is its free space map, <path>_fsm (fsm.py), which tinypg
+still reads and writes directly, and a table may have a TOAST relation
+(toast.py) for values too big to keep inline.
 """
 
 import os
 
+from .bufmgr import EXCLUSIVE, MAIN_FORKNUM, SHARE, Backend, RelFileLocator
 from .fsm import MAX_HEAP_TUPLE_SIZE, FreeSpaceMap
 from .heaptuple import (MAX_HEAP_TUPLES_PER_PAGE, deform_datums, deform_tuple,
                         form_tuple, make_desc, read_header, set_ctid)
@@ -17,7 +20,7 @@ from .page import BLCKSZ, PD_ALL_VISIBLE, Page, maxalign
 
 
 class HeapFile:
-    def __init__(self, path, types, toast=None):
+    def __init__(self, path, types, toast=None, pool=None, locator=None):
         self.path = path
         self.desc = make_desc(types)
         self.toast = toast            # a toast.ToastRel, or None
@@ -30,11 +33,19 @@ class HeapFile:
             open(path, "wb").close()          # CREATE TABLE: an empty file
         self.fsm = FreeSpaceMap(path + "_fsm", self.nblocks)
         self.target_block = None              # rd_targblock: where this session last inserted
+        self.pool = pool                      # a bufmgr.SharedBuffers, or None
+        if pool is not None:
+            self.locator = locator or RelFileLocator(1663, 5, 16384)
+            pool.smgr.register(self.locator, path)
+            self.backend = Backend(pool)
 
     def new_session(self):
         """A new backend: PostgreSQL caches the last insert target per
         backend (in the relation cache), so a new one starts without."""
         self.target_block = None
+        if self.pool is not None:
+            assert not self.backend.private, "a session ended holding pins"
+            self.backend = Backend(self.pool)
         if self.toast:
             self.toast.heap.new_session()
 
@@ -42,6 +53,14 @@ class HeapFile:
         return os.path.getsize(self.path) // BLCKSZ
 
     def read_page(self, blkno):
+        """A copy of page blkno. Through the pool: pin, share lock, copy,
+        unlock and unpin."""
+        if self.pool is not None:
+            buf = self.backend.read_buffer(self.locator, MAIN_FORKNUM, blkno)
+            self.backend.lock(buf, SHARE)
+            page = Page(bytes(self.backend.page(buf).data))
+            self.backend.unlock_release(buf)
+            return page
         with open(self.path, "rb") as f:
             f.seek(blkno * BLCKSZ)
             return Page(f.read(BLCKSZ))
@@ -82,21 +101,43 @@ class HeapFile:
         if target is None and self.nblocks() > 0:
             target = self.nblocks() - 1
         while target is not None:
-            page = self.read_page(target)
+            buf, page = self.get_for_update(target)
             free = page.heap_free_space()
             if need <= free:
                 self.target_block = target
-                return target, page
+                return target, page, buf
+            if buf is not None:
+                self.backend.unlock_release(buf)
             target = self.fsm.record_and_get(target, free, need)
-        blkno = self.nblocks()                  # RelationAddBlocks(): one new page
-        self.write_page(blkno, Page())
+        self.target_block = None
+        if self.pool is None:
+            blkno = self.nblocks()              # RelationAddBlocks(): one new page
+            self.write_page(blkno, Page())
+            self.target_block = blkno
+            return blkno, self.read_page(blkno), None
+        # ExtendBufferedRel(): a zeroed buffer, locked; the page is
+        # initialized in the buffer and the buffer marked dirty
+        blkno, buf = self.backend.extend(self.locator, MAIN_FORKNUM)
+        page = self.backend.page(buf)
+        page.init()
+        self.backend.mark_dirty(buf)
         self.target_block = blkno
-        return blkno, self.read_page(blkno)
+        return blkno, page, buf
+
+    def get_for_update(self, blkno):
+        """(buffer, page) to change: through the pool, the page in its
+        buffer, pinned and exclusively locked; without one, a copy (buffer
+        None) that put_tuple() writes back."""
+        if self.pool is None:
+            return None, self.read_page(blkno)
+        buf = self.backend.read_buffer(self.locator, MAIN_FORKNUM, blkno)
+        self.backend.lock(buf, EXCLUSIVE)
+        return buf, self.backend.page(buf)
 
     def put_tuple(self, tup, xid):
         """RelationGetBufferForTuple() and RelationPutHeapTuple(): put a
         formed tuple on a page and return its ctid."""
-        blkno, page = self.page_for_tuple(len(tup))
+        blkno, page, buf = self.page_for_tuple(len(tup))
         offnum = page.add_item(tup, max_items=MAX_HEAP_TUPLES_PER_PAGE)
         h = page.header()
         if h.flags & PD_ALL_VISIBLE:            # no longer true for everyone
@@ -109,7 +150,11 @@ class HeapFile:
         prune = page.header().prune_xid
         if prune == 0 or xid < prune:
             page.set_header(prune_xid=xid)
-        self.write_page(blkno, page)
+        if buf is None:
+            self.write_page(blkno, page)
+        else:
+            self.backend.mark_dirty(buf)
+            self.backend.unlock_release(buf)
         return blkno, offnum
 
     def detoast(self, datum):

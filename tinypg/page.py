@@ -78,6 +78,15 @@ class Page:
             assert len(data) == BLCKSZ
             self.data = bytearray(data)
 
+    @classmethod
+    def over(cls, block):
+        """A Page that is a view of block (a bytearray, e.g. a shared
+        buffer), not a copy: changes to the page change the block."""
+        assert len(block) == BLCKSZ
+        page = cls.__new__(cls)
+        page.data = block
+        return page
+
     def init(self, special_size=0):
         """PageInit(): zero the page, then point lower and upper at the ends."""
         special_size = maxalign(special_size)

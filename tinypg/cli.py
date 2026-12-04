@@ -1,4 +1,5 @@
 """python3 -m tinypg inspect | fsm | trace | compare | trace-layout | trace-toast | trace-fsm
+                  | trace-buffers
 
 inspect       print the pages of a table file, tinypg's or PostgreSQL's
 fsm           print a free space map file, tinypg's or PostgreSQL's
@@ -10,6 +11,7 @@ trace-layout  how each column of recorded rows is placed in the tuple, as
 trace-toast   what the toaster does to recorded rows, step by step, as JSON
               (lesson 3's figure)
 trace-fsm     the free space map through lesson 4's recording, as JSON
+trace-buffers the buffer pool through lesson 5's recording, as JSON
 """
 
 import argparse
@@ -313,9 +315,240 @@ def compare_fsm_fixture(fixture, d):
     compare_pages(pages(fixture["final_heap"]), mine(table))
 
 
+def replay_buffers(fixture, step):
+    """Lesson 5's fixture: a pool of shared buffers seeded with the
+    server's pg_buffercache snapshot and its clock hand (inferred by the
+    recorder), then the recorded steps: one-block reads, a pin held by a
+    cursor, pg_buffercache_mark_dirty() and pg_buffercache_evict().
+    step(n, st, pool, info) is called after each, with tinypg's EXPLAIN-like
+    counts and what the clock sweep did."""
+    from .bufmgr import (BM_DIRTY, BM_PERMANENT, BM_TAG_VALID, BM_VALID,
+                         BUF_USAGECOUNT_SHIFT, Backend, BufferTag, MAIN_FORKNUM,
+                         RelFileLocator, SharedBuffers)
+
+    class NoFiles:
+        """Reads give an empty page and writes are only counted: the replay
+        is about which buffer holds what, not about the bytes."""
+        def read(self, tag):
+            return bytes(BLCKSZ)
+
+        def write(self, tag, data):
+            pass
+
+    pool = SharedBuffers(fixture["nbuffers"], NoFiles())
+    for d, row in zip(pool.descs, fixture["start"]):
+        if row["tag"] is not None:
+            d.tag = BufferTag(*row["tag"])
+            pool.table[d.tag] = d.buf_id
+            d.state = (BM_TAG_VALID | BM_VALID | BM_PERMANENT
+                       | (BM_DIRTY if row["isdirty"] else 0)
+                       | row["usagecount"] << BUF_USAGECOUNT_SHIFT)
+    pool.next_victim = fixture["hand"]
+    backend = Backend(pool)
+    rel = RelFileLocator(*fixture["locator"])
+    cursor = None
+
+    def buffer_of(block):
+        return pool.table[BufferTag(rel.spc, rel.db, rel.rel, MAIN_FORKNUM, block)]
+
+    for n, st in enumerate(fixture["steps"]):
+        before = dict(pool.stats)
+        pool.trace = []
+        result = None
+        hand = pool.next_victim
+        if st["do"] == "read":
+            buf = backend.read_buffer(rel, MAIN_FORKNUM, st["block"])
+            backend.release(buf)
+        elif st["do"] == "pin":
+            cursor = backend.read_buffer(rel, MAIN_FORKNUM, st["block"])
+        elif st["do"] == "unpin":
+            backend.release(cursor)
+        elif st["do"] == "mark_dirty":
+            result = pool.mark_dirty_unpinned(buffer_of(st["block"]), backend)
+        elif st["do"] == "evict":
+            result = pool.evict_unpinned(buffer_of(st["block"]), backend)
+        counts = {k: pool.stats[k] - before[k] for k in ("hit", "read", "written")
+                  if pool.stats[k] != before[k]}
+        step(n, st, pool, {"counts": counts, "sweep": pool.trace, "hand": hand,
+                           "result": result})
+        pool.trace = None
+    return pool
+
+
+def buffer_rows(snapshot, fixture):
+    """pg_buffercache rows as short text: 'books 3 u=1 pinned dirty'."""
+    out = []
+    for r in snapshot:
+        if r["tag"] is None:
+            out.append("(empty)")
+            continue
+        name = fixture["names"].get(str(r["tag"][2]), str(r["tag"][2]))
+        fork = {0: "", 1: " fsm", 2: " vm"}.get(r["tag"][3], " init")
+        out.append(f"{name}{fork} {r['tag'][4]} u={r['usagecount']}"
+                   + (" pinned" if r["pinning_backends"] else "")
+                   + (" dirty" if r["isdirty"] else ""))
+    return out
+
+
+def compare_buffers_fixture(fixture):
+    print(f"a pool of {fixture['nbuffers']} buffers, seeded from pg_buffercache; clock hand"
+          f" at buffer {fixture['hand'] + 1} (inferred)")
+    total = 0
+
+    def step(n, st, pool, info):
+        nonlocal total
+        mine, theirs = pool.snapshot(), st["after"]
+        what = st["do"] + (f" block {st['block']}" if "block" in st else "")
+        if st["do"] == "read":
+            pg = st["explain"]
+            what += (f": PostgreSQL {' '.join(f'{k}={v}' for k, v in pg.items())},"
+                     f" tinypg {' '.join(f'{k}={v}' for k, v in info['counts'].items())}")
+            if pg != info["counts"]:
+                what += " (DIFFERENT)"
+                total += 1
+        diff = [k for k in range(len(mine)) if mine[k] != theirs[k]]
+        total += len(diff)
+        print(f"{n:2}. {what}; all {len(mine)} buffers "
+              + ("the same" if not diff else f"DIFFER in {len(diff)}"))
+        for k in diff:
+            a, b = buffer_rows([theirs[k]], fixture)[0], buffer_rows([mine[k]], fixture)[0]
+            print(f"      buffer {k + 1}: postgres {a}, tinypg {b}")
+
+    replay_buffers(fixture, step)
+    print("every step the same" if total == 0 else f"{total} differences")
+    return total
+
+
+def buffer_cells(snapshot, fixture):
+    """The pg-buffers figure's view of a pool: name, block, usage, pins, dirty."""
+    cells = []
+    for r in snapshot:
+        if r["tag"] is None:
+            cells.append(None)
+            continue
+        name = fixture["names"].get(str(r["tag"][2]), str(r["tag"][2]))
+        cells.append({"name": name + {0: "", 1: " fsm", 2: " vm"}.get(r["tag"][3], " init"),
+                      "block": r["tag"][4], "usage": r["usagecount"],
+                      "pins": r["pinning_backends"], "dirty": r["isdirty"]})
+    return cells
+
+
+def cmd_trace_buffers(args):
+    """Frames for lesson 5's figure: the pool after each recorded step."""
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+    start = buffer_cells(fixture["start"], fixture)
+    frames = [{"caption": (
+        f"The pool after the session's warm-up: {fixture['nbuffers']} buffers, every one"
+        f" holding a catalog page, none of books. The clock hand (inferred) points at"
+        f" buffer {fixture['hand'] + 1}: the next buffer the sweep will look at."),
+        "buffers": start, "hand": fixture["hand"], "marks": {}, "pg": None}]
+    prev = start
+
+    def label(c):
+        return f"{c['name']} block {c['block']}" if c else "nothing"
+
+    def step(n, st, pool, info):
+        nonlocal prev
+        if st["do"] == "show":
+            return
+        cells = buffer_cells(pool.snapshot(), fixture)
+        marks, text = {}, ""
+        decs = [b for a, b in info["sweep"] if a == "decrement"]
+        skips = sorted({b for a, b in info["sweep"] if a == "pinned"})
+        victim = next((b for a, b in info["sweep"] if a == "victim"), None)
+        for b in decs:
+            marks[b] = "dec"
+        for b in skips:
+            marks[b] = "skip"
+        if st["do"] == "read":
+            name = f"books block {st['block']}"
+            if victim is None:
+                b = next(k for k, c in enumerate(cells) if c and c["name"] == "books"
+                         and c["block"] == st["block"])
+                marks[b] = "hit"
+                cap = (f"Read {name}: a hit. The buffer table points at buffer {b + 1};"
+                       f" pinning it " + (f"raises its usage count to {cells[b]['usage']}."
+                                          if prev[b]["usage"] < cells[b]["usage"] else
+                                          "leaves its usage count at 5, the maximum.")
+                       + " The hand does not move.")
+            else:
+                marks[victim] = "victim"
+                def nums(bs):
+                    bs = [str(b + 1) for b in bs]
+                    return bs[0] if len(bs) == 1 else ", ".join(bs[:-1]) + " and " + bs[-1]
+                if not decs and not skips:
+                    cap = (f"Read {name}: a miss. Buffer {victim + 1}, under the hand, is"
+                           f" unpinned with usage count 0, so it is the victim; it held"
+                           f" {label(prev[victim])}.")
+                else:
+                    cap = f"Read {name}: a miss. From buffer {info['hand'] + 1}, the hand"
+                    if decs and len(set(decs)) == len(decs) and len(decs) <= 6:
+                        cap += (f" lowers the usage count of buffer{'s' if len(decs) > 1 else ''}"
+                                f" {nums(decs)}")
+                    elif decs:
+                        cap += (f" lowers the usage counts of {len(set(decs))} buffers"
+                                + (f", {len(decs)} times in all" if len(set(decs)) != len(decs) else ""))
+                    if skips:
+                        cap += (f"{',' if decs else ''} passes pinned buffer {nums(skips)}"
+                                f" without lowering it")
+                    cap += (f", and stops at buffer {victim + 1}, unpinned with usage count 0;"
+                            f" it held {label(prev[victim])}.")
+                if "written" in info["counts"]:
+                    cap += " That page was dirty, so it is written out first."
+                cap += f" Now the buffer holds {name}, usage count 1."
+            pg = {"explain": st["explain"], "tinypg": info["counts"]}
+        elif st["do"] == "pin":
+            b = next(k for k, c in enumerate(cells) if c and c["name"] == "books"
+                     and c["block"] == st["block"])
+            marks[b] = "hit"
+            cap = (f"A cursor fetches the row at ({st['block']},1) and keeps its buffer pinned:"
+                   f" buffer {b + 1} now has one pinning backend, and the pin raised its usage"
+                   f" count to {cells[b]['usage']}.")
+            pg = None
+        elif st["do"] == "mark_dirty":
+            b = next(k for k, c in enumerate(cells) if c and c["name"] == "books"
+                     and c["block"] == st["block"])
+            marks[b] = "hit"
+            cap = (f"pg_buffercache_mark_dirty() marks buffer {b + 1} ({label(cells[b])})"
+                   f" dirty. Its usage count stays {cells[b]['usage']}: the function pins it"
+                   f" without counting a use.")
+            pg = None
+        elif st["do"] == "evict":
+            b = next(k for k, c in enumerate(cells) if c and c["name"] == "books"
+                     and c["block"] == st["block"])
+            marks[b] = "skip"
+            cap = (f"pg_buffercache_evict() on buffer {b + 1} ({label(cells[b])}) refuses:"
+                   f" a pinned buffer cannot be evicted. tinypg's evict_unpinned() refuses"
+                   f" too.")
+            pg = None
+        else:
+            b = next(k for k, c in enumerate(cells) if c and c["name"] == "books"
+                     and c["block"] == st["block"])
+            marks[b] = "hit"
+            cap = (f"CLOSE and COMMIT drop the cursor's pin: buffer {b + 1} has no pinning"
+                   f" backend, and the next sweep that reaches it will lower its usage count.")
+            pg = None
+        same = cells == buffer_cells(st["after"], fixture)
+        frames.append({"caption": cap, "buffers": cells, "hand": pool.next_victim,
+                       "marks": {str(k): v for k, v in marks.items()},
+                       "pg": dict(pg or {}, same=same)})
+        prev = cells
+
+    replay_buffers(fixture, step)
+    head = {"source": f"python3 -m tinypg trace-buffers {args.fixture}"}
+    print(json.dumps(head)[:-1] + ', "frames": [')
+    print(",\n".join(json.dumps(f) for f in frames))
+    print("]}")
+
+
 def cmd_compare(args):
     with open(args.fixture) as f:
         fixture = json.load(f)
+    if "nbuffers" in fixture:
+        if compare_buffers_fixture(fixture):
+            raise SystemExit(1)
+        return
     if "bulk" in fixture:
         with tempfile.TemporaryDirectory() as d:
             compare_fsm_fixture(fixture, d)
@@ -669,5 +902,8 @@ def main(argv=None):
     s = sub.add_parser("trace-fsm", help="lesson 4's free space map steps, as JSON")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_trace_fsm)
+    s = sub.add_parser("trace-buffers", help="lesson 5's buffer pool steps, as JSON")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_trace_buffers)
     args = p.parse_args(argv)
     args.run(args)
