@@ -16,6 +16,7 @@ there is no pool.
 """
 
 import os
+import struct
 
 from .bufmgr import EXCLUSIVE, MAIN_FORKNUM, SHARE, Backend, RelFileLocator
 from .fsm import MAX_HEAP_TUPLE_SIZE, FreeSpaceMap
@@ -164,7 +165,7 @@ class HeapFile:
             # XLogInsert(), then PageSetLSN(): pd_lsn is the record's end
             init = offnum == 1 and page.max_offset() == 1
             _, end = log_heap_insert(self.wal, self.locator, blkno, offnum, tup, xid,
-                                     init, all_visible)
+                                     init, all_visible, page=bytes(page.data))
             page.set_header(lsn=end)
         if buf is None:
             if self.wal is not None:
@@ -173,6 +174,32 @@ class HeapFile:
         else:
             self.backend.unlock_release(buf)
         return blkno, offnum
+
+    def set_xmin_committed(self, blkno):
+        """What a scan does when it finds the inserting transactions of a
+        page's tuples committed: set HEAP_XMIN_COMMITTED on each, so the
+        next look needn't ask the commit log. tinypg takes every xmin as
+        committed. 19 sets them in a batch under a share-exclusive lock and
+        then calls MarkBufferDirtyHint() once (heapam_visibility.c), which
+        may log the page whole (lesson 7). Returns how many it set."""
+        from .bufmgr import SHARE_EXCLUSIVE
+        from .heaptuple import HEAP_XMIN_COMMITTED, HEAP_XMIN_INVALID
+        buf = self.backend.read_buffer(self.locator, MAIN_FORKNUM, blkno)
+        self.backend.lock(buf, SHARE_EXCLUSIVE)
+        page = self.backend.page(buf)
+        n = 0
+        for off in range(1, page.max_offset() + 1):
+            lp = page.item_id(off)
+            if lp.flags != 1:                       # LP_NORMAL only
+                continue
+            mask, = struct.unpack_from("<H", page.data, lp.off + 20)
+            if not mask & (HEAP_XMIN_COMMITTED | HEAP_XMIN_INVALID):
+                struct.pack_into("<H", page.data, lp.off + 20, mask | HEAP_XMIN_COMMITTED)
+                n += 1
+        if n:
+            self.backend.mark_dirty_hint(buf)
+        self.backend.unlock_release(buf)
+        return n
 
     def detoast(self, datum):
         from .toast import detoast

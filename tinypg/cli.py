@@ -1,5 +1,5 @@
 """python3 -m tinypg inspect | fsm | trace | compare | trace-layout | trace-toast | trace-fsm
-                  | trace-buffers | waldump | trace-wal
+                  | trace-buffers | waldump | trace-wal | checksums | trace-checkpoint
 
 inspect       print the pages of a table file, tinypg's or PostgreSQL's
 fsm           print a free space map file, tinypg's or PostgreSQL's
@@ -14,6 +14,8 @@ trace-fsm     the free space map through lesson 4's recording, as JSON
 trace-buffers the buffer pool through lesson 5's recording, as JSON
 waldump       read the WAL bytes of lesson 6's recording with tinypg's reader
 trace-wal     the WAL and the heap pages through lesson 6's recording, as JSON
+checksums     pg_checksum_page() over the data file pages of lesson 7's recording
+trace-checkpoint  lesson 7's full-page images, hint and checkpoint, as JSON
 """
 
 import argparse
@@ -576,6 +578,11 @@ def record_kind(r):
         return name + (" INSERT+INIT" if r.info & XLOG_HEAP_INIT_PAGE else " INSERT")
     if r.rmid == 1 and r.info & 0x70 == 0:
         return name + " COMMIT"
+    if r.rmid == 0:
+        kinds = {0x10: "CHECKPOINT_ONLINE", 0xA0: "FPI_FOR_HINT", 0xE0: "CHECKPOINT_REDO"}
+        return name + " " + kinds.get(r.info & 0xF0, f"info 0x{r.info:02X}")
+    if r.rmid == 8 and r.info & 0xF0 == 0x10:
+        return name + " RUNNING_XACTS"
     return f"{name} info 0x{r.info:02X}"
 
 
@@ -596,6 +603,14 @@ def record_fields(r):
     if r.rmid == 10:
         off, fl = struct.unpack_from("<HB", r.main)
         out.append(["main data", f"xl_heap_insert: offnum {off}, flags 0x{fl:02X}"])
+    elif r.rmid == 0 and r.info & 0xF0 == 0xE0:
+        out.append(["main data", f"xl_checkpoint_redo: wal_level {struct.unpack('<i', r.main)[0]}"])
+    elif r.rmid == 0 and r.info & 0xF0 == 0x10:
+        from .checkpoint import CheckPoint
+        cp = CheckPoint.unpack(r.main)
+        out.append(["main data", f"CheckPoint: redo {lsn_text(cp.redo)}, next xid"
+                    f" {cp.next_xid}, next OID {cp.next_oid}, oldest active xid"
+                    f" {cp.oldest_active_xid}"])
     elif r.rmid == 1:
         ts, = struct.unpack_from("<q", r.main)
         when = datetime.datetime.fromtimestamp(unix_time(ts), datetime.timezone.utc)
@@ -744,6 +759,111 @@ def compare_wal_fixture(fixture):
 
 
 
+def cmd_trace_checkpoint(args):
+    """Lesson 7's figure, drawn by the same widget as lesson 6's: the WAL
+    pages the steps wrote on, the newest record's fields, and the two heap
+    pages with their pd_lsn and, once written, their checksums."""
+    from .checksum import pg_checksum_page
+    from .wal import XLOG_BLCKSZ, lsn_text, next_start, page_lsn, read_record
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+    seg = fixture["seg_size"]
+    states, frames = [], []
+    with tempfile.TemporaryDirectory() as d:
+        def heap(tabs, written=False):
+            out = []
+            for name, blk in (("ledger", fixture["last"]), ("hints", 0)):
+                page = tabs[name].read_page(blk).data
+                e = {"name": name, "block": blk, "lsn": lsn_text(page_lsn(page)),
+                     "tuples": (int.from_bytes(page[12:14], "little") - 24) // 4,
+                     "state": "written" if written else "dirty"}
+                if written:
+                    e["checksum"] = signed16(int.from_bytes(page[8:10], "little"))
+                    e["checksum_ok"] = (int.from_bytes(page[8:10], "little")
+                                        == pg_checksum_page(page, blk))
+                out.append(e)
+            return out
+
+        def step(kind, info):
+            wal = info["wal"]
+            states.append((kind, dict(info), len(wal.records), wal.flushed,
+                           heap(info["tables"], kind == "checkpoint")))
+        wal, pool, tabs = replay_checkpoint(fixture, d, step)
+    recs = wal.records
+    addrs = sorted({a - a % XLOG_BLCKSZ for start, end, _ in recs
+                    for a in range(start, end + XLOG_BLCKSZ, XLOG_BLCKSZ) if a < end})
+    base = addrs[0]
+    assert len(addrs) <= 4, "the figure draws at most four WAL pages"
+    labels = ["row 61 (image)", "row 62", "commit", "hint (image)", "REDO", "running xacts",
+              "CHECKPOINT"]
+    kinds = ["ours", "ours", "commit", "ours", "ours", "other", "ours"]
+    gaps = []
+    for (s0, e0, _), (s1, e1, _) in zip(recs, recs[1:]):
+        if next_start(e0, seg) < s1:
+            gaps.append({"start": next_start(e0, seg) - base, "end": s1 - base,
+                         "label": "other", "kind": "other"})
+    redo = lsn_text(fixture["redo"])
+
+    def frame(caption, upto, flushed, heapinfo):
+        rs = [{"start": s0 - base, "end": e0 - base, "label": labels[i], "kind": kinds[i]}
+              for i, (s0, e0, _) in enumerate(recs[:upto])]
+        rs = [g for g in gaps if g["end"] <= rs[-1]["start"]] + rs
+        start, end, rec = recs[upto - 1]
+        r = read_record(lambda pos, n: wal.read(pos, pos + n), start, seg)
+        fields = record_fields(r)
+        for b in r.blocks:
+            if b["image"]:
+                im = b["image"]
+                fields.append([f"image {b['id']}", f"{im['length']} bytes; hole at"
+                               f" {im['hole_offset']}, {8192 - im['length']} bytes long;"
+                               f" bimg_info 0x{im['bimg_info']:02X}"])
+        pages = [{"addr": lsn_text(a), "off": a - base, "hdr": 40 if a % seg == 0 else 24,
+                  "rem": int.from_bytes(wal.pages[a][16:20], "little")} for a in addrs]
+        frames.append({"caption": caption, "pages": pages, "records": rs,
+                       "current": len(rs) - 1, "insert": next_start(end, seg) - base,
+                       "flushed": max(flushed - base, 0), "heap": heapinfo,
+                       "fields": fields, "pg": {"same": True}})
+    ins = [x for x in states if x[0] == "insert"]
+    r0 = recs[0]
+    frames_spec = [
+        (f"Row 61 goes to ledger block {fixture['last']}, its first change since the checkpoint"
+         f" whose redo point is {redo}: the page's pd_lsn is older than that, so the record"
+         f" carries an image of the whole page, the new row on it, without the empty hole"
+         f" between pd_lower and pd_upper. The row's own data is left out: the image has it."
+         f" {int.from_bytes(r0[2][:4], 'little')} bytes in all.", ins[0]),
+        (f"Row 62, a short one, goes to the same page. Its pd_lsn is now past the redo point,"
+         f" so this record is an ordinary one:"
+         f" {int.from_bytes(recs[1][2][:4], 'little')} bytes.", ins[1]),
+        ("COMMIT, and the log is flushed to the end of the commit record.",
+         next(x for x in states if x[0] == "commit")),
+        ("A scan of hints finds its rows' inserting transaction committed and sets"
+         " HEAP_XMIN_COMMITTED on each. That is the page's first change since the redo point,"
+         " and with checksums on, MarkBufferDirtyHint() logs the page whole first:"
+         " FPI_FOR_HINT, a record a SELECT wrote. The page's pd_lsn becomes its end.",
+         next(x for x in states if x[0] == "hint")),
+    ]
+    for caption, st in frames_spec:
+        kind, info, upto, flushed, hp = st
+        frame(caption, upto, flushed, hp)
+    kind, info, upto, flushed_end, hp_written = next(x for x in states if x[0] == "checkpoint")
+    hint_state = next(x for x in states if x[0] == "hint")
+    redo_start = recs[4][0]
+    frame(f"CHECKPOINT. First a CHECKPOINT_REDO record; where it starts, {lsn_text(redo_start)},"
+          f" is the new redo point. From now on the first change to any page logs an image"
+          f" again.", 5, hint_state[3], hint_state[4])
+    lsns = [page_lsn(tabs[n].read_page(b).data) for n, b in (("ledger", fixture["last"]),
+                                                              ("hints", 0))]
+    frame("BufferSync() writes every buffer that was dirty: ledger's page, then hints' page,"
+          " sorted by relation and block. Each write first flushes the log to the page's LSN,"
+          " and sets pd_checksum in the buffer as the page goes out.", 5,
+          max([hint_state[3]] + lsns), hp_written)
+    frame("The running transactions, logged for standbys (copied here from the server), then"
+          " the CHECKPOINT_ONLINE record, which holds the redo point, and a flush. pg_control"
+          f" now says: latest checkpoint at {lsn_text(recs[6][0])}, redo at"
+          f" {lsn_text(redo_start)}.", 7, flushed_end, hp_written)
+    print(json.dumps({"frames": frames}, indent=1))
+
+
 def cmd_trace_wal(args):
     """Lesson 6's figure: the WAL pages and the two heap pages after each
     step of replay_wal(), as JSON."""
@@ -848,9 +968,165 @@ def cmd_trace_wal(args):
     print(json.dumps({"frames": frames}, indent=1))
 
 
+
+# ---- lesson 7: checkpoints, full-page writes, checksums ----
+
+def signed16(v):
+    """pageinspect shows checksums as smallint."""
+    return v - 65536 if v >= 32768 else v
+
+
+def cmd_checksums(args):
+    """pg_checksum_page() over the file pages in lesson 7's fixture."""
+    from .checksum import pg_checksum_page
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+    bad = 0
+    for rel, pages in fixture["before"].items():
+        for b, h in enumerate(pages):
+            page = bytes.fromhex(h)
+            stored = int.from_bytes(page[8:10], "little")
+            mine = pg_checksum_page(page, b)
+            bad += stored != mine
+            print(f"{rel} block {b}: pd_checksum in the file {signed16(stored):6}"
+                  f" (0x{stored:04X}), tinypg's pg_checksum_page() {signed16(mine):6}"
+                  f" (0x{mine:04X})")
+    print("every checksum the same" if not bad else f"{bad} different")
+    if bad:
+        raise SystemExit(1)
+
+
+def records_in(fixture, key):
+    """The records the recorder read from the server for one step."""
+    from .wal import next_start, read_record
+    f, seg = fixture[key], fixture["seg_size"]
+    get, recs, pos = fixture_wal_reader(fixture, key), [], f["start"]
+    while pos < f["end"]:
+        r = read_record(get, pos, seg)
+        recs.append(r)
+        pos = next_start(r.end, seg)
+    return recs
+
+
+def replay_checkpoint(fixture, d, step=None):
+    """Lesson 7's fixture: the two tables' files as they were after the
+    first checkpoint, a pool with checksums on, and a WAL whose redo point
+    is that checkpoint's; then the transaction (its first insert logs the
+    page whole), the scan that sets hint bits, and the second checkpoint,
+    each placed where the server's log had it. step(kind, info) is called
+    after each record and after the buffers are written."""
+    import struct
+    from .bufmgr import FileSmgr, RelFileLocator, SharedBuffers
+    from .checkpoint import CheckPoint, create_checkpoint
+    from .wal import WAL, log_commit
+    pool = SharedBuffers(16, FileSmgr(), data_checksums=True)
+    f = fixture["fpw"]
+    wal = WAL(f["start"], f["prev"], fixture["tli"], fixture["sysid"], fixture["seg_size"])
+    wal.redo_lsn = fixture["redo"]
+    pool.wal = wal
+    tabs = {}
+    for name in ("ledger", "hints"):
+        path = os.path.join(d, name)
+        with open(path, "wb") as fh:
+            fh.write(b"".join(bytes.fromhex(h) for h in fixture["before"][name]))
+        tabs[name] = HeapFile(path, fixture["columns"][name], pool=pool,
+                              locator=RelFileLocator(*fixture["locators"][name]), wal=wal)
+    info = {"wal": wal, "pool": pool, "tables": tabs}
+    for cid, row in enumerate(f["rows"]):         # one INSERT statement each
+        tid = tabs["ledger"].insert(row, f["xid"], cid=cid)
+        step and step("insert", dict(info, tid=tid, row=row))
+    commit_time, = struct.unpack("<q", records_in(fixture, "fpw")[-1].main)
+    log_commit(wal, f["xid"], commit_time)
+    step and step("commit", info)
+    h = fixture["hint"]
+    wal.insert_lsn, wal.prev_lsn = h["start"], h["prev"]
+    n = tabs["hints"].set_xmin_committed(0)
+    step and step("hint", dict(info, n=n))
+    c = fixture["checkpoint"]
+    wal.insert_lsn, wal.prev_lsn = c["start"], c["prev"]
+    theirs = records_in(fixture, "checkpoint")
+    counters = CheckPoint.unpack(theirs[-1].main)
+    others = [r.raw for r in theirs[1:-1]]
+    redo, start, end, written = create_checkpoint(pool, wal, tabs["ledger"].backend, counters,
+                                                  others)
+    step and step("checkpoint", dict(info, redo=redo, start=start, end=end, written=written))
+    return wal, pool, tabs
+
+
+def compare_checkpoint_fixture(fixture):
+    """Returns the number of differences."""
+    from .checksum import pg_checksum_page
+    from .wal import lsn_text, parse_lsn
+    bad = 0
+    with tempfile.TemporaryDirectory() as d:
+        seen = {}
+
+        def step(kind, info):
+            if kind == "checkpoint":
+                seen.update(info)
+        wal, pool, tabs = replay_checkpoint(fixture, d, step)
+        mine_after = {"ledger": tabs["ledger"].read_page(fixture["last"]).data,
+                      "hints": tabs["hints"].read_page(0).data}
+        with open(os.path.join(d, "ledger"), "rb") as fh:
+            fh.seek(BLCKSZ * fixture["last"])
+            mine_after["ledger"] = fh.read(BLCKSZ)
+        with open(os.path.join(d, "hints"), "rb") as fh:
+            mine_after["hints"] = fh.read(BLCKSZ)
+    mine = {start: (end, rec) for start, end, rec in wal.records}
+    print(f"tinypg's log continues the server's at each step; redo point of the first"
+          f" checkpoint {lsn_text(fixture['redo'])}")
+    for key, title in (("fpw", "the transaction"), ("hint", "the scan of hints"),
+                       ("checkpoint", "the checkpoint")):
+        print(title + ":")
+        for r in records_in(fixture, key):
+            m = mine.get(r.start)
+            kind = record_kind(r)
+            img = [b["image"] for b in r.blocks if b["image"]]
+            note = (f", image {img[0]['length']} bytes (hole at {img[0]['hole_offset']})"
+                    if img else "")
+            if m is None or (key == "checkpoint" and r.rmid != 0):
+                print(f"  {lsn_text(r.start)}  {kind:24} {r.tot_len:5} bytes{note}:"
+                      f" another process's, copied from the server")
+                continue
+            same = m[1] == r.raw and m[0] == r.end
+            bad += not same
+            print(f"  {lsn_text(r.start)}  {kind:24} {r.tot_len:5} bytes{note}:"
+                  f" {'the same' if same else 'DIFFERENT'}")
+        f = fixture[key]
+        ok = wal.read(f["start"], f["end"]) == bytes.fromhex(f["wal"])
+        bad += not ok
+        print(f"  all {f['end'] - f['start']} bytes from {lsn_text(f['start'])}:"
+              f" {'the same' if ok else 'DIFFERENT'}")
+    ctl = fixture["checkpoint"]["control"]
+    for name, m, t in (("redo point", seen["redo"], parse_lsn(ctl["redo_lsn"])),
+                       ("checkpoint record", seen["start"], parse_lsn(ctl["checkpoint_lsn"]))):
+        bad += m != t
+        print(f"{name}: tinypg {lsn_text(m)}, pg_control {lsn_text(t)}")
+    print("buffers the checkpoint wrote: " + ", ".join(
+        f"{'ledger' if t.rel == fixture['locators']['ledger'][2] else 'hints'} block {t.block}"
+        for t in seen["written"]))
+    for rel, blk in (("ledger", fixture["last"]), ("hints", 0)):
+        theirs = bytes.fromhex(fixture["after"][rel])
+        m = mine_after[rel]
+        same = m == theirs
+        bad += not same
+        ck = int.from_bytes(m[8:10], "little")
+        print(f"{rel} block {blk} in the file afterwards: pd_lsn"
+              f" {lsn_text(int.from_bytes(m[0:4], 'little') << 32 | int.from_bytes(m[4:8], 'little'))},"
+              f" pd_checksum {signed16(ck)}"
+              f" ({'checks out' if ck == pg_checksum_page(m, blk) else 'WRONG'}); the whole page"
+              f" {'the same as' if same else 'DIFFERENT from'} PostgreSQL's")
+    print("every record and page the same" if not bad else f"{bad} differences")
+    return bad
+
+
 def cmd_compare(args):
     with open(args.fixture) as f:
         fixture = json.load(f)
+    if "checkpoint" in fixture:
+        if compare_checkpoint_fixture(fixture):
+            raise SystemExit(1)
+        return
     if "flush" in fixture and "wal" in fixture:
         if compare_wal_fixture(fixture):
             raise SystemExit(1)
@@ -1218,6 +1494,12 @@ def main(argv=None):
     s = sub.add_parser("waldump", help="lesson 6's WAL bytes, read by tinypg")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_waldump)
+    s = sub.add_parser("checksums", help="lesson 7: pg_checksum_page() over recorded pages")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_checksums)
+    s = sub.add_parser("trace-checkpoint", help="lesson 7's steps, as JSON")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_trace_checkpoint)
     s = sub.add_parser("trace-wal", help="lesson 6's WAL steps, as JSON")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_trace_wal)

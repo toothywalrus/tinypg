@@ -12,8 +12,8 @@ compressed) and that full_page_writes is on; the script checks both.
 It drops and recreates the table notes, then:
 
 1. in one transaction inserts 4 rows of about 2000 bytes, which fill block
-   0 (a fifth would start block 1, and the free space map's first page,
-   whose update logs a full-page image when checksums are on), and commits;
+   0 (a fifth would start block 1 and update the free space map, which
+   with checksums on can log a full-page image of a map page), and commits;
 2. reads the WAL from where the insert position was before the
    transaction to where it is after: the records through pg_walinspect,
    the bytes straight from the segment file, and both heap pages;

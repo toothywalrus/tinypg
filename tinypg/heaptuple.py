@@ -26,6 +26,8 @@ SIZEOF_HEAP_TUPLE_HEADER = TUPLE_HEADER.size    # 23
 HEAP_HASNULL = 0x0001        # there is a null bitmap
 HEAP_HASVARWIDTH = 0x0002    # some column is variable width
 HEAP_HASEXTERNAL = 0x0004    # some column is a TOAST pointer
+HEAP_XMIN_COMMITTED = 0x0100 # hint: the inserting transaction committed
+HEAP_XMIN_INVALID = 0x0200   # hint: it aborted
 HEAP_XMAX_INVALID = 0x0800   # nobody deleted or locked this tuple
 # t_infomask2: the low 11 bits are the number of columns
 HEAP_NATTS_MASK = 0x07FF

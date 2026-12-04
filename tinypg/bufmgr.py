@@ -28,6 +28,7 @@ rings, the background writer, and local buffers for temporary tables.
 import os
 from typing import NamedTuple
 
+from .checksum import page_set_checksum
 from .page import BLCKSZ, Page
 
 # ---- the state word (buf_internals.h) ----
@@ -174,7 +175,7 @@ class SharedBuffers:
     """The buffer pool: descriptors, blocks, the buffer table and the clock
     hand (StrategyControl->nextVictimBuffer). One per "cluster"."""
 
-    def __init__(self, nbuffers, smgr=None):
+    def __init__(self, nbuffers, smgr=None, data_checksums=False):
         self.nbuffers = nbuffers
         self.descs = [BufferDesc(i) for i in range(nbuffers)]
         self.blocks = [bytearray(BLCKSZ) for _ in range(nbuffers)]
@@ -183,6 +184,7 @@ class SharedBuffers:
         self.next_victim = 0            # the clock hand
         self.complete_passes = 0
         self.wal = None                 # lesson 6: flushed before a page is written
+        self.data_checksums = data_checksums   # lesson 7: pd_checksum set on every write
         # what EXPLAIN (BUFFERS) counts: hit, read, dirtied, written
         self.stats = {"hit": 0, "read": 0, "dirtied": 0, "written": 0, "evicted": 0}
         self.trace = None               # a list: the sweep appends what it does
@@ -239,7 +241,35 @@ class SharedBuffers:
         buf.state &= ~(BM_DIRTY | BM_CHECKPOINT_NEEDED)  # TerminateBufferIO(clear_dirty)
 
     def before_write(self, buf, page):
-        """Hook for what happens to a page on its way to disk (lesson 7)."""
+        """PageSetChecksum() on the buffer itself, as FlushBuffer() does in
+        19: the buffer keeps the checksum it was last written with."""
+        if self.data_checksums:
+            page_set_checksum(page.data, buf.tag.block)
+
+    def buffer_sync(self, backend):
+        """BufferSync(), as a checkpoint runs it: mark every dirty permanent
+        buffer BM_CHECKPOINT_NEEDED, then write those, sorted by tablespace,
+        relation, fork and block so that each file is written in order.
+        (PostgreSQL also spreads the writes over checkpoint_completion_target
+        of the interval and balances tablespaces; tinypg writes at once.)
+        Returns the tags written."""
+        todo = []
+        for buf in self.descs:
+            if buf.state & BM_DIRTY and buf.state & BM_PERMANENT:
+                buf.state |= BM_CHECKPOINT_NEEDED
+                todo.append(buf)
+        todo.sort(key=lambda b: (b.tag.spc, b.tag.db, b.tag.rel, b.tag.fork, b.tag.block))
+        written = []
+        for buf in todo:
+            if buf.state & BM_CHECKPOINT_NEEDED:        # SyncOneBuffer()
+                buf.state += BUF_REFCOUNT_ONE           # PinBuffer_Locked()
+                backend.private[buf.buf_id] = 1
+                backend.lock(buf.buf_id, SHARE_EXCLUSIVE)
+                self.flush_buffer(buf, backend)
+                backend.unlock(buf.buf_id)
+                backend.unpin(buf.buf_id)
+                written.append(buf.tag)
+        return written
 
     def invalidate_victim(self, buf):
         """InvalidateVictimBuffer(): take the buffer out of the buffer table
@@ -453,6 +483,29 @@ class Backend:
         if not buf.state & BM_DIRTY:
             self.pool.stats["dirtied"] += 1
         buf.state |= BM_DIRTY
+
+    def mark_dirty_hint(self, buf_id, standard=True):
+        """MarkBufferDirtyHint(): a change that needn't be logged (a hint
+        bit), under a share-exclusive lock. If it makes the buffer dirty and
+        checksums are on, the page may have to be logged whole first
+        (XLogSaveBufferForHint()), and then pd_lsn is that record's end:
+        a torn write of a page whose checksum covers the hint would
+        otherwise be unrepairable."""
+        from .wal import log_hint
+        assert self.locks.get(buf_id) in (SHARE_EXCLUSIVE, EXCLUSIVE)
+        pool, buf = self.pool, self.pool.descs[buf_id]
+        if buf.state & BM_DIRTY:
+            return None
+        buf.state |= BM_DIRTY
+        pool.stats["dirtied"] += 1
+        if pool.wal is None or not pool.data_checksums or not buf.state & BM_PERMANENT:
+            return None
+        page = Page.over(pool.blocks[buf_id])
+        logged = log_hint(pool.wal, buf.tag.locator, buf.tag.block, page.data,
+                          fork=buf.tag.fork, standard=standard)
+        if logged:
+            page.set_header(lsn=logged[1])
+        return logged
 
     def flush_all(self):
         """FlushRelationsAllBuffers()-like: write every dirty buffer now,

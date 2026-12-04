@@ -2,10 +2,10 @@
 (src/backend/access/transam/xloginsert.c and xlog.c, access/xlogrecord.h,
 access/xlog_internal.h).
 
-A change to a page is first described in a WAL record. XLogInsert() builds
-the record (assemble() here), gives it a place in the log and returns the
-position just past it, its end LSN, which the caller stores in the page's
-pd_lsn. Before the page itself may be written, the log must be flushed at
+A change to a page in a buffer is also described in a WAL record.
+XLogInsert() builds the record (assemble() here), gives it a place in the
+log and returns the position just past it, its end LSN, which the caller
+stores in the page's pd_lsn. Before the page itself may be written, the log must be flushed at
 least that far: the pool calls WAL.flush(pd_lsn) in flush_buffer().
 
 An LSN is a byte position in the log. The log is cut into 8 KB pages, each
@@ -13,8 +13,13 @@ starting with a header (24 bytes, or 40 on the first page of a 16 MB
 segment file); records are MAXALIGNed, follow each other with no gaps but
 the page headers, and run on from one page to the next when they don't fit.
 
+The first change to a page after a checkpoint's redo point logs an image
+of the whole page (lesson 7), so that redo never has to trust a page that
+may have been torn while it was being written.
+
 What tinypg keeps: the WAL pages in a dict, the insert position, the
-previous record's start (xl_prev), and how far the log has been flushed.
+previous record's start (xl_prev), how far the log has been flushed, and
+the redo pointer of the last checkpoint.
 It has no WAL buffers to run out of, no insertion locks, no files.
 """
 
@@ -51,7 +56,16 @@ BKPBLOCK_SAME_REL = 0x80
 XLR_BLOCK_ID_DATA_SHORT = 255
 XLR_BLOCK_ID_DATA_LONG = 254
 
+# XLogRecordBlockImageHeader: length, hole_offset, bimg_info
+IMAGE_HEADER = struct.Struct("<HHB")
+BKPIMAGE_HAS_HOLE = 0x01
+BKPIMAGE_APPLY = 0x02
+SIZE_OF_PAGE_HEADER_DATA = 24
+
 RM_XLOG_ID, RM_XACT_ID, RM_HEAP_ID = 0, 1, 10
+XLOG_CHECKPOINT_ONLINE = 0x10
+XLOG_FPI_FOR_HINT = 0xA0
+XLOG_CHECKPOINT_REDO = 0xE0
 RMGR_NAMES = {0: "XLOG", 1: "Transaction", 2: "Storage", 8: "Standby", 9: "Heap2",
               10: "Heap"}
 XLOG_HEAP_INSERT = 0x00
@@ -85,29 +99,66 @@ class BlockRef(NamedTuple):
     data: bytes = b""
     fork: int = 0
     will_init: bool = False   # REGBUF_WILL_INIT: redo rebuilds the page from nothing
+    page: Optional[bytes] = None   # the page as it is in the buffer, for an image
+    standard: bool = True     # REGBUF_STANDARD: a hole between pd_lower and pd_upper
 
 
-def assemble(rmid, info, xid, blocks=(), main=b""):
+def page_lsn(page):
+    """pd_lsn: two uint32s, the high half first."""
+    hi, lo = struct.unpack_from("<II", page)
+    return hi << 32 | lo
+
+
+def page_image(page, standard):
+    """The image of a page XLogRecordAssemble() would log: with a standard
+    page, the bytes between pd_lower and pd_upper are left out."""
+    hole_offset = hole_length = 0
+    if standard:
+        lower, upper = struct.unpack_from("<HH", page, 12)
+        if lower >= SIZE_OF_PAGE_HEADER_DATA and lower < upper <= len(page):
+            hole_offset, hole_length = lower, upper - lower
+    image = bytes(page[:hole_offset]) + bytes(page[hole_offset + hole_length:])
+    return image, hole_offset, hole_length
+
+
+def assemble(rmid, info, xid, blocks=(), main=b"", redo_lsn=0, full_page_writes=True):
     """XLogRecordAssemble(): the record's bytes, with xl_prev and xl_crc
     still zero. First the fixed header, then a header for each block
     (BKPBLOCK_SAME_REL instead of a RelFileLocator when it is the previous
     block's relation), then the main data's length; after all the headers,
-    each block's data in the same order, then the main data."""
+    each block's image and data in the same order, then the main data.
+
+    A block whose page has not changed since the redo point (pd_lsn <=
+    redo_lsn) is logged as an image of the whole page, and then its data is
+    left out: the image already has the change. A page redo will build
+    from nothing (will_init) needs no image."""
     heads, payload, prev = bytearray(), bytearray(), None
     for b in blocks:
         flags = b.fork
         if b.will_init:
             flags |= BKPBLOCK_WILL_INIT
-        if b.data:
+        image = None
+        if b.page is not None and full_page_writes and not b.will_init:
+            if page_lsn(b.page) <= redo_lsn:
+                image = page_image(b.page, b.standard)
+        data = b"" if image else b.data
+        if image:
+            flags |= BKPBLOCK_HAS_IMAGE
+        if data:
             flags |= BKPBLOCK_HAS_DATA
         same = prev is not None and prev == b.locator
         if same:
             flags |= BKPBLOCK_SAME_REL
-        heads += BLOCK_HEADER.pack(b.id, flags, len(b.data))
+        heads += BLOCK_HEADER.pack(b.id, flags, len(data))
+        if image:
+            img, hole_offset, hole_length = image
+            bimg_info = BKPIMAGE_APPLY | (BKPIMAGE_HAS_HOLE if hole_length else 0)
+            heads += IMAGE_HEADER.pack(len(img), hole_offset, bimg_info)
+            payload += img
         if not same:
             heads += RELFILELOCATOR.pack(*b.locator)
         heads += struct.pack("<I", b.block)
-        payload += b.data
+        payload += data
         prev = b.locator
     if main:
         if len(main) > 255:
@@ -137,6 +188,8 @@ class WAL:
         self.prev_lsn = prev_lsn
         self.flushed = insert_lsn        # what came before is taken as flushed
         self.tli, self.sysid, self.seg_size = tli, sysid, seg_size
+        self.redo_lsn = 0                # RedoRecPtr: the last checkpoint's redo point
+        self.full_page_writes = True
         self.pages = {}                  # page address -> bytearray(XLOG_BLCKSZ)
         self.records = []                # (start, end, bytes) of each insert()
         self.trace = None                # a list, to note what happens
@@ -160,10 +213,16 @@ class WAL:
         record into place, page by page (CopyXLogRecordToWAL()). Returns
         (start, end): end is the MAXALIGNed position after the record,
         which is what XLogInsert() returns."""
-        start = self.insert_lsn
         struct.pack_into("<Q", rec, 8, self.prev_lsn)
         struct.pack_into("<I", rec, CRC_OFFSET,
                          crc32c(rec[:CRC_OFFSET], crc32c(rec[SIZE_OF_XLOG_RECORD:])))
+        return self.insert_raw(rec)
+
+    def insert_raw(self, rec):
+        """Place a finished record (xl_prev and CRC filled in): one of
+        insert()'s, or one another process wrote, copied from a server."""
+        start = self.insert_lsn
+        assert struct.unpack_from("<Q", rec, 8)[0] == self.prev_lsn, "xl_prev does not chain"
         pos, done = start, 0
         while True:
             addr = pos - pos % XLOG_BLCKSZ
@@ -214,11 +273,12 @@ class WAL:
 # ---- the records heapam.c and xact.c write ----
 
 def log_heap_insert(wal, locator, blkno, offnum, tup, xid, init_page,
-                    all_visible_cleared=False):
+                    all_visible_cleared=False, page=None):
     """heap_insert()'s XLOG part: main data xl_heap_insert, block 0 the heap
     page, with xl_heap_header and the tuple after its 23-byte header as the
     block's data. The first and only tuple on a page makes it an INIT_PAGE
-    record: redo builds the page afresh instead of reading it.
+    record: redo builds the page afresh instead of reading it. page is the
+    page in its buffer, the tuple already on it, for a full-page image.
     (PostgreSQL also registers the visibility map page as block 1 when it
     clears a bit there; tinypg has no visibility map.)"""
     info = XLOG_HEAP_INSERT | (XLOG_HEAP_INIT_PAGE if init_page else 0)
@@ -226,8 +286,22 @@ def log_heap_insert(wal, locator, blkno, offnum, tup, xid, init_page,
     infomask2, infomask, hoff = struct.unpack_from("<HHB", tup, 18)
     data = HEAP_HEADER.pack(infomask2, infomask, hoff) + bytes(tup[SIZEOF_HEAP_TUPLE_HEADER:])
     rec = assemble(RM_HEAP_ID, info, xid,
-                   [BlockRef(0, tuple(locator), blkno, data, will_init=init_page)],
-                   HEAP_INSERT.pack(offnum, flags))
+                   [BlockRef(0, tuple(locator), blkno, data, will_init=init_page,
+                             page=page)],
+                   HEAP_INSERT.pack(offnum, flags), wal.redo_lsn, wal.full_page_writes)
+    return wal.insert(rec)
+
+
+def log_hint(wal, locator, blkno, page, fork=0, standard=True, xid=0):
+    """XLogSaveBufferForHint(): a hint bit (or another change that needn't
+    be logged) is about to make a page dirty. If the page has not been
+    logged since the redo point, log an image of it, XLOG_FPI_FOR_HINT, so
+    that a torn write of it can be repaired. Returns (start, end) or None."""
+    if page_lsn(page) > wal.redo_lsn:
+        return None
+    rec = assemble(RM_XLOG_ID, XLOG_FPI_FOR_HINT, xid,
+                   [BlockRef(0, tuple(locator), blkno, fork=fork, page=bytes(page),
+                             standard=standard)], b"", wal.redo_lsn, True)
     return wal.insert(rec)
 
 
@@ -283,8 +357,9 @@ def _gather(get, pos, n, seg_size, tot=None):
 def decode(rec):
     """DecodeXLogRecord(), roughly: the block references and the main data."""
     tot, xid, prev, info, rmid, crc = RECORD_HEADER.unpack_from(rec, 0)
-    pos, blocks, main_len = SIZE_OF_XLOG_RECORD, [], 0
-    while pos < tot:
+    pos, blocks, main_len, datatotal = SIZE_OF_XLOG_RECORD, [], 0, 0
+    while tot - pos > datatotal:            # headers left before the data
+
         bid = rec[pos]
         if bid == XLR_BLOCK_ID_DATA_SHORT:
             main_len = rec[pos + 1]
@@ -297,12 +372,14 @@ def decode(rec):
         assert bid <= 32, f"block id {bid}: tinypg reads block references and main data only"
         _, fork_flags, data_length = BLOCK_HEADER.unpack_from(rec, pos)
         pos += BLOCK_HEADER.size
+        datatotal += data_length
         b = {"id": bid, "fork": fork_flags & BKPBLOCK_FORK_MASK,
              "flags": fork_flags & 0xF0, "data_length": data_length, "image": None}
         if fork_flags & BKPBLOCK_HAS_IMAGE:
             length, hole_offset, bimg_info = struct.unpack_from("<HHB", rec, pos)
             pos += 5
             b["image"] = {"length": length, "hole_offset": hole_offset, "bimg_info": bimg_info}
+            datatotal += length
         if fork_flags & BKPBLOCK_SAME_REL:
             b["locator"] = blocks[-1]["locator"]
         else:
