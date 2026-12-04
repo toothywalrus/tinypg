@@ -28,7 +28,7 @@ than its own ran, and tries again, at most five times.
 
 Writes:
   DIR/NN-*.txt                         psql output, verbatim; tinypg's
-                                       checksums (03) and comparison (09)
+                                       checksums (03) and comparison (08)
   tests/fixtures/pg19_checkpoint.json  pages before and after, the WAL
                                        bytes of each step, LSNs, xids
 """
