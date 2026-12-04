@@ -438,9 +438,21 @@ def cmd_trace_buffers(args):
     with open(args.fixture) as f:
         fixture = json.load(f)
     start = buffer_cells(fixture["start"], fixture)
+    # Say what the pool holds rather than assume it: the warm-up's last
+    # statement can leave a page of the table itself in a buffer.
+    ours = [(i, r["tag"][4]) for i, r in enumerate(fixture["start"])
+            if r["tag"] is not None and r["tag"][2] == fixture["relfilenode"]]
+    empty = sum(r["tag"] is None for r in fixture["start"])
+    held = fixture["nbuffers"] - empty - len(ours)
+    parts = [f"{held} holding catalog pages"]
+    if ours:
+        parts.append(", ".join(f"buffer {i + 1} holding {fixture['table']} block {b}"
+                               for i, b in ours))
+    if empty:
+        parts.append(f"{empty} empty")
     frames = [{"caption": (
-        f"The pool after the session's warm-up: {fixture['nbuffers']} buffers, every one"
-        f" holding a catalog page, none of books. The clock hand (inferred) points at"
+        f"The pool after the session's warm-up: {fixture['nbuffers']} buffers, "
+        + " and ".join(parts) + f". The clock hand (inferred) points at"
         f" buffer {fixture['hand'] + 1}: the next buffer the sweep will look at."),
         "buffers": start, "hand": fixture["hand"], "marks": {}, "pg": None}]
     prev = start
