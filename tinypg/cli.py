@@ -2240,6 +2240,151 @@ def cmd_snapshots(args):
     return 0 if ok else 1
 
 
+def replay_visibility(fixture, on_read=None, d=None):
+    """Lesson 12's fixture replayed: the sessions run by lesson 11's
+    Backend, so tinypg takes each snapshot itself (and compares it with
+    PostgreSQL's); each read checks the page PostgreSQL had just before it
+    with satisfies_mvcc() and sets hint bits as allowed, and the result is
+    compared with the rows PostgreSQL returned and with the page it had
+    right after, byte for byte. A statement that also wrote (the WITH
+    clauses) is checked on the page after it, where its own change is.
+    The last read follows a checkpoint; it goes through a buffer pool with
+    checksums on and a WAL positioned where the server's was, and must log
+    the same full-page image. on_read(ev, result, same) is called for each
+    read; d is a scratch directory for that table's file."""
+    import tempfile
+    from .heaptuple import deform_tuple
+    from .page import Page
+    from .snapshot import READ_COMMITTED, REPEATABLE_READ, Backend, new_world
+    from .visibility import GroupLSNs, Reader, scan_buffer, scan_page
+    events = fixture["events"]
+    first = next(ev["xid"] for ev in events if ev["do"] == "write")
+    procs, gen, subtrans = new_world(first)
+    backends, asynchronous, lsns = {}, set(), GroupLSNs()
+    last_read = max(i for i, ev in enumerate(events) if ev["do"] == "read")
+    desc = make_desc(["int4"])
+    ok = True
+
+    def backend(name):
+        if name not in backends:
+            backends[name] = Backend(name, procs, gen, subtrans)
+        return backends[name]
+
+    for i, ev in enumerate(events):
+        b, do = backend(ev["s"]), ev["do"]
+        if do == "none":
+            if "synchronous_commit = off" in ev["sql"]:
+                asynchronous.add(ev["s"])
+        elif do in ("begin", "begin rr"):
+            b.begin(REPEATABLE_READ if do == "begin rr" else READ_COMMITTED)
+        elif do == "commit":
+            b.commit()
+        elif do == "rollback":
+            b.rollback()
+        elif do == "snapshot":
+            ok &= b.run("read").text() == ev["snapshot"]
+        elif do == "write":
+            _, xid = b.run("write")
+            ok &= xid == ev["xid"]
+            if ev["s"] in asynchronous:               # committed by now: autocommit
+                lsns.async_commit([xid], fixture["async_commit"]["end"])
+        elif do in ("read", "write+read"):
+            implicit = b._implicit()
+            snap = b.statement()
+            xid = b.write() if do == "write+read" else None
+            reader = Reader(snap, b.is_current, gen.clog.get, commit_lsn=lsns,
+                            flushed=ev["flushed"])
+            page = Page(bytearray.fromhex(ev["after" if xid else "before"]))
+            logged = None
+            if i == last_read:
+                (visible, cases, changed), logged, page = pooled_scan(
+                    fixture, page, reader, d or tempfile.mkdtemp(prefix="tinypg-"))
+            else:
+                visible, cases, changed = scan_page(page, reader)
+            ids = [deform_tuple(page.get_item(n), desc)[0] for n in visible]
+            b.end_statement()
+            if implicit:
+                b.commit()
+            after = bytes.fromhex(ev["after"])
+            same_page = page.data == after if not logged else masked(page.data) == masked(after) \
+                and page.header().lsn == fixture["fpi"]["end"]
+            result = {"snapshot": snap.text(), "curcid": snap.curcid, "visible": ids,
+                      "cases": cases, "changed": changed, "logged": logged,
+                      "same_page": same_page, "xid": xid}
+            same = (snap.text() == ev["snapshot"] and ids == ev["visible"] and same_page
+                    and xid == ev.get("xid")
+                    and (not logged or logged == (fixture["fpi"]["start"], fixture["fpi"]["end"])))
+            ok &= same
+            if on_read:
+                on_read(ev, result, same)
+        else:
+            raise ValueError(do)
+    return ok
+
+
+def pooled_scan(fixture, page, reader, d):
+    """The last read of lesson 12's fixture, through shared buffers: the
+    page as a file (with its checksum, which the in-memory copy needn't
+    have right), read into a pool with checksums on, scanned."""
+    from .bufmgr import MAIN_FORKNUM, FileSmgr, RelFileLocator, SharedBuffers
+    from .checksum import page_set_checksum
+    from .page import Page
+    from .visibility import scan_buffer
+    from .wal import WAL
+    f = fixture["fpi"]
+    wal = WAL(f["start"], f["prev"], 1, fixture["sysid"], fixture["seg_size"])
+    wal.redo_lsn = fixture["redo"]
+    pool = SharedBuffers(16, FileSmgr(), data_checksums=True)
+    pool.wal = wal
+    data = bytearray(page.data)
+    page_set_checksum(data, 0)
+    path = os.path.join(d, "items")
+    with open(path, "wb") as fh:
+        fh.write(data)
+    t = HeapFile(path, ["int4"], pool=pool, locator=RelFileLocator(*fixture["locator"]), wal=wal)
+    buf = t.backend.read_buffer(t.locator, MAIN_FORKNUM, 0)
+    result, logged = scan_buffer(t.backend, buf, reader)
+    out = Page(bytearray(t.backend.page(buf).data))
+    t.backend.unpin(buf)
+    return result, logged, out
+
+
+def cmd_visibility(args):
+    """Lesson 12: each recorded read replayed by tinypg, tuple by tuple:
+    which rule decided, the hint bits set (and those the commit-LSN rule
+    held back), and the answer compared with PostgreSQL's."""
+    from .versions import flag_names
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+
+    def bits(mask):
+        return " ".join(n.removeprefix("HEAP_") for n in flag_names(mask, 0)) or "-"
+
+    def show(ev, r, same):
+        what = "WITH ... SELECT" if ev["do"] == "write+read" else "SELECT"
+        print(f"{ev['s']}  {what}, snapshot {r['snapshot']}, command id {r['curcid']}")
+        for off, (case, set_, refused) in r["cases"].items():
+            note = f"sets {bits(set_)}" if set_ else ""
+            if refused:
+                note += f"holds back {bits(sum(refused))} (commit not flushed)"
+            print(f"   lp {off}  {'sees ' if off in r['visible_lps'] else 'skips'}  "
+                  f"{case:<44} {note}".rstrip())
+        tail = "page unchanged" if not r["changed"] else "page dirtied"
+        if r["logged"]:
+            tail += f", FPI_FOR_HINT logged at {lsn_text(r['logged'][0])}"
+        print(f"   sees {','.join(map(str, r['visible'])) or 'nothing'}; {tail}  "
+              + ("(same)" if same else "(DIFFERENT)"))
+
+    def on_read(ev, r, same):
+        r["visible_lps"] = r["visible"]          # row N is lp N in this table
+        show(ev, r, same)
+
+    print("each read: per line pointer, the rule that decided and the hint bits;"
+          " (same) where PostgreSQL's rows and page after the read were the same")
+    ok = replay_visibility(fixture, on_read)
+    return 0 if ok else 1
+
+
 def cmd_trace_snapshots(args):
     """Lesson 11's figure: the sessions of the recording up to the end of
     S's transaction (outputs 01 to 06), replayed by tinypg. Each frame is
@@ -2422,6 +2567,9 @@ def main(argv=None):
     s = sub.add_parser("trace-snapshots", help="lesson 11's sessions and snapshots, as JSON")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_trace_snapshots)
+    s = sub.add_parser("visibility", help="lesson 12: the recorded reads, tuple by tuple")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_visibility)
     s = sub.add_parser("trace-wal", help="lesson 6's WAL steps, as JSON")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_trace_wal)

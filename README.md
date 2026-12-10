@@ -27,6 +27,7 @@ The code as it stands at the end of lesson N is the tag `lesson-NN`:
 | `lesson-09` | Transaction IDs and the commit log | lazy xid assignment, parents before subtransactions, the next-xid counter and its wraparound, `pg_xact` pages and segment files (two bits per xid), commit and abort with subtransactions, sub-committed across pages, ZEROPAGE for a new page, redo of commit, abort and ZEROPAGE records |
 | `lesson-10` | xmin, xmax and the life of a row version | UPDATE and DELETE on a page: the new version's header, t_xmax and t_ctid on the old one, HOT and heap-only flags, HEAP_KEYS_UPDATED, pd_prune_xid, following t_ctid to the newest version |
 | `lesson-11` | Snapshots: what a transaction can see | snapshots from the proc array (xmin, xmax, the running xids, cached subtransaction xids and their overflow), `XidInMVCCSnapshot()`, pg_subtrans, a snapshot per statement in READ COMMITTED and one per transaction in REPEATABLE READ, the xmin a backend holds between statements |
+| `lesson-12` | Visibility rules and hint bits | `HeapTupleSatisfiesMVCC()` branch by branch (inserter, deleter, the transaction's own changes by command id), hint bits and when a reader may set them (the snapshot, the commit log's per-group LSN for asynchronous commits), a sequential scan's page-at-a-time check that marks the buffer dirty once, and the full-page image a hint can cost after a checkpoint |
 
 ```sh
 git checkout lesson-01
@@ -70,6 +71,7 @@ python3 -m tinypg versions tests/fixtures/pg19_versions.json
 python3 -m tinypg trace-versions tests/fixtures/pg19_versions.json
 python3 -m tinypg snapshots tests/fixtures/pg19_snapshots.json
 python3 -m tinypg trace-snapshots tests/fixtures/pg19_snapshots.json
+python3 -m tinypg visibility tests/fixtures/pg19_visibility.json
 ```
 
 `inspect` reads any heap file whose column types tinypg knows (`bool`,
@@ -107,12 +109,14 @@ write them, so `compare` checks LZ4 tables by reading the server's pages.
 - `tinypg/snapshot.py`: snapshots, the proc array and sessions running
   transactions at two isolation levels (`procarray.c`, `snapmgr.c`,
   `subtrans.c`)
+- `tinypg/visibility.py`: which versions a snapshot sees, and hint bits
+  (`heapam_visibility.c`)
 - `tinypg/toast.py`: TOAST (`heaptoast.c`, `toast_helper.c`,
   `toast_internals.c`, `toast_compression.c`, `detoast.c`)
 - `tinypg/cli.py`: `inspect`, `fsm`, `trace`, `compare`, `trace-layout`,
   `trace-toast`, `trace-fsm`, `trace-buffers`, `waldump`, `trace-wal`, `checksums`, `trace-checkpoint`,
   `recover`, `trace-recovery`, `clog`, `trace-xact`, `versions`, `trace-versions`,
-  `snapshots`, `trace-snapshots`
+  `snapshots`, `trace-snapshots`, `visibility`
 - `tools/record_pg19.py`: records lesson 1's fixture (and the lesson's
   outputs) from a running PostgreSQL 19 server with `pageinspect`
 - `tools/record_tuple_layout.py`: the same for lesson 2
@@ -134,4 +138,7 @@ write them, so `compare` checks LZ4 tables by reading the server's pages.
   own too
 - `tools/record_snapshots.py`: the same for lesson 11, on a cluster of its
   own, with several psql sessions open at once taking turns
+- `tools/record_visibility.py`: the same for lesson 12, on a cluster of its
+  own with checksums on and the WAL writer slowed down, so that an
+  asynchronous commit stays unflushed for a few statements
 - `tools/pgrec.py`: what the recorders share

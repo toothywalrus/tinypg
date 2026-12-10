@@ -199,6 +199,7 @@ class Backend:
         self.first_snapshot_set = False
         self.live = []                  # xids assigned and not rolled back
         self.curcid = 0
+        self.wrote = False
         self.last_latest = INVALID_XID  # the newest xid of the last transaction
 
     # -- transactions --
@@ -218,19 +219,26 @@ class Backend:
         return False
 
     def statement(self):
-        """GetTransactionSnapshot() for the next statement."""
+        """GetTransactionSnapshot() for the next statement. Its curcid is
+        the command id the statement runs as (SnapshotSetCommandId() keeps
+        a REPEATABLE READ snapshot's up to date)."""
         if not self.first_snapshot_set:
             self.snapshot = self.procs.get_snapshot_data(self.proc, self.curcid)
             self.first_snapshot_set = True
         elif self.isolation == READ_COMMITTED:
             self.snapshot = self.procs.get_snapshot_data(self.proc, self.curcid)
+        self.snapshot = self.snapshot._replace(curcid=self.curcid)
+        self.wrote = False
         return self.snapshot
 
     def end_statement(self):
-        """SnapshotResetXmin() once the statement's snapshot is popped."""
+        """SnapshotResetXmin() once the statement's snapshot is popped, and
+        CommandCounterIncrement(), which moves to the next command id only
+        if this one was used to write something."""
         if self.isolation == READ_COMMITTED:
             self.proc.xmin = INVALID_XID
-        self.curcid += 1
+        if self.wrote:
+            self.curcid += 1
 
     def write(self):
         """A statement that changes a table takes an xid if this
@@ -239,6 +247,7 @@ class Backend:
         and into pg_subtrans. Returns the xid the row gets."""
         before = [bool(lv.xid) for lv in self.tx.stack]
         xid = self.tx.write()
+        self.wrote = True
         for i, lv in enumerate(self.tx.stack):
             if before[i] or not lv.xid:
                 continue
@@ -304,7 +313,9 @@ class Backend:
     def run(self, kind):
         """Run a statement: kind "read" takes a snapshot and returns it,
         "write" also takes an xid and returns (snapshot, xid). Outside a
-        transaction block the statement is a transaction of its own."""
+        transaction block the statement is a transaction of its own.
+        (A statement that writes and reads, as one with a data-modifying
+        WITH does, is "write": its read uses the same snapshot.)"""
         implicit = self._implicit()
         snap = self.statement()
         result = snap if kind == "read" else (snap, self.write())
