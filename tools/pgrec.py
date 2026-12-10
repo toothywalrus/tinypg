@@ -176,3 +176,45 @@ class Cluster:
     def use(self, database="postgres"):
         os.environ.update(PGHOST=self.dir, PGPORT=str(self.port), PGUSER="postgres",
                           PGDATABASE=database)
+
+
+class Live:
+    """One psql session kept open, for recordings where several sessions
+    take turns (lessons 11 to 13). run() sends a statement and waits for
+    psql to finish printing what it answered; the record is the statement,
+    each line after a prompt with the session's name (as psql would show
+    "A=>" at a terminal), then psql's output verbatim. The session's
+    application_name is its name, so pg_stat_activity can tell them apart.
+
+    Only send what can't block: a statement that waits for a lock would
+    leave run() waiting too."""
+
+    def __init__(self, name, log=None):
+        self.name = name
+        self.log = log
+        self.proc = subprocess.Popen(["psql", "-X", "-v", "ON_ERROR_STOP=0"],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True, bufsize=1,
+                                     env={**os.environ, "PGAPPNAME": name})
+
+    def run(self, sql, shown=True):
+        """sql's output as psql printed it; with shown, also appended to
+        self.log (a list) with the prompt lines in front."""
+        self.proc.stdin.write(sql.rstrip("\n") + "\n\\echo @@done\n")
+        self.proc.stdin.flush()
+        out = []
+        while True:
+            line = self.proc.stdout.readline()
+            if line == "@@done\n" or line == "":
+                break
+            out.append(line)
+        text = "".join(out)
+        if shown and self.log is not None:
+            lines = sql.rstrip("\n").split("\n")
+            self.log.append("".join(f"{self.name}{'=>' if i == 0 else '->'} {l}\n"
+                                    for i, l in enumerate(lines)) + text)
+        return text
+
+    def close(self):
+        self.proc.stdin.close()
+        self.proc.wait()

@@ -1,0 +1,306 @@
+{
+ "server": "PostgreSQL 19.0 (Homebrew) on aarch64-apple-darwin27.2.0, compiled by Apple clang version 21.0.0 (clang-2100.4.1.1), 64-bit",
+ "events": [
+  {
+   "s": "C",
+   "do": "none",
+   "sql": "CREATE TABLE items (id int)\n    WITH (autovacuum_enabled = off);"
+  },
+  {
+   "s": "C",
+   "do": "write",
+   "sql": "INSERT INTO items VALUES (1) RETURNING xmin;",
+   "xid": 663
+  },
+  {
+   "s": "C",
+   "do": "read",
+   "sql": "SELECT pg_current_snapshot(), array_agg(id ORDER BY id) AS visible FROM items;",
+   "snapshot": "664:664:",
+   "visible": [
+    1
+   ]
+  },
+  {
+   "s": "A",
+   "do": "begin",
+   "sql": "BEGIN;"
+  },
+  {
+   "s": "A",
+   "do": "write",
+   "sql": "INSERT INTO items VALUES (2) RETURNING xmin;",
+   "xid": 664
+  },
+  {
+   "s": "B",
+   "do": "begin",
+   "sql": "BEGIN;"
+  },
+  {
+   "s": "B",
+   "do": "write",
+   "sql": "INSERT INTO items VALUES (3) RETURNING xmin;",
+   "xid": 665
+  },
+  {
+   "s": "C",
+   "do": "read",
+   "sql": "SELECT pg_current_snapshot(), array_agg(id ORDER BY id) AS visible FROM items;",
+   "snapshot": "664:664:",
+   "visible": [
+    1
+   ]
+  },
+  {
+   "s": "B",
+   "do": "commit",
+   "sql": "COMMIT;"
+  },
+  {
+   "s": "C",
+   "do": "read",
+   "sql": "SELECT pg_current_snapshot(), array_agg(id ORDER BY id) AS visible FROM items;",
+   "snapshot": "664:666:664",
+   "visible": [
+    1,
+    3
+   ]
+  },
+  {
+   "s": "A",
+   "do": "read",
+   "sql": "SELECT pg_current_snapshot(), array_agg(id ORDER BY id) AS visible FROM items;",
+   "snapshot": "664:666:",
+   "visible": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "s": "Q",
+   "do": "begin",
+   "sql": "BEGIN;"
+  },
+  {
+   "s": "Q",
+   "do": "read",
+   "sql": "SELECT pg_current_snapshot(), array_agg(id ORDER BY id) AS visible FROM items;",
+   "snapshot": "664:666:664",
+   "visible": [
+    1,
+    3
+   ]
+  },
+  {
+   "s": "R",
+   "do": "begin rr",
+   "sql": "BEGIN ISOLATION LEVEL REPEATABLE READ;"
+  },
+  {
+   "s": "R",
+   "do": "read",
+   "sql": "SELECT pg_current_snapshot(), array_agg(id ORDER BY id) AS visible FROM items;",
+   "snapshot": "664:666:664",
+   "visible": [
+    1,
+    3
+   ]
+  },
+  {
+   "s": "A",
+   "do": "commit",
+   "sql": "COMMIT;"
+  },
+  {
+   "s": "Q",
+   "do": "read",
+   "sql": "SELECT pg_current_snapshot(), array_agg(id ORDER BY id) AS visible FROM items;",
+   "snapshot": "666:666:",
+   "visible": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "s": "R",
+   "do": "read",
+   "sql": "SELECT pg_current_snapshot(), array_agg(id ORDER BY id) AS visible FROM items;",
+   "snapshot": "664:666:664",
+   "visible": [
+    1,
+    3
+   ]
+  },
+  {
+   "s": "C",
+   "do": "activity",
+   "sql": "SELECT application_name AS session, backend_xid, backend_xmin, state\nFROM pg_stat_activity WHERE application_name IN ('Q', 'R') ORDER BY 1;",
+   "rows": [
+    [
+     "Q",
+     "",
+     "",
+     "idle in transaction"
+    ],
+    [
+     "R",
+     "",
+     "664",
+     "idle in transaction"
+    ]
+   ]
+  },
+  {
+   "s": "Q",
+   "do": "commit",
+   "sql": "COMMIT;"
+  },
+  {
+   "s": "R",
+   "do": "commit",
+   "sql": "COMMIT;"
+  },
+  {
+   "s": "S",
+   "do": "begin rr",
+   "sql": "BEGIN ISOLATION LEVEL REPEATABLE READ;"
+  },
+  {
+   "s": "T",
+   "do": "write",
+   "sql": "INSERT INTO items VALUES (4) RETURNING xmin;",
+   "xid": 666
+  },
+  {
+   "s": "U",
+   "do": "begin",
+   "sql": "BEGIN;"
+  },
+  {
+   "s": "U",
+   "do": "write",
+   "sql": "INSERT INTO items VALUES (5) RETURNING xmin;",
+   "xid": 667
+  },
+  {
+   "s": "U",
+   "do": "rollback",
+   "sql": "ROLLBACK;"
+  },
+  {
+   "s": "S",
+   "do": "read",
+   "sql": "SELECT pg_current_snapshot(), array_agg(id ORDER BY id) AS visible FROM items;",
+   "snapshot": "668:668:",
+   "visible": [
+    1,
+    2,
+    3,
+    4
+   ]
+  },
+  {
+   "s": "T",
+   "do": "write",
+   "sql": "INSERT INTO items VALUES (6) RETURNING xmin;",
+   "xid": 668
+  },
+  {
+   "s": "S",
+   "do": "read",
+   "sql": "SELECT pg_current_snapshot(), array_agg(id ORDER BY id) AS visible FROM items;",
+   "snapshot": "668:668:",
+   "visible": [
+    1,
+    2,
+    3,
+    4
+   ]
+  },
+  {
+   "s": "S",
+   "do": "commit",
+   "sql": "COMMIT;"
+  },
+  {
+   "s": "P",
+   "do": "begin",
+   "sql": "BEGIN;"
+  },
+  {
+   "s": "P",
+   "do": "write",
+   "sql": "INSERT INTO items VALUES (7) RETURNING xmin;",
+   "xid": 669
+  },
+  {
+   "s": "P",
+   "do": "savepoint",
+   "sql": "SAVEPOINT s1;"
+  },
+  {
+   "s": "P",
+   "do": "write",
+   "sql": "INSERT INTO items VALUES (8) RETURNING xmin;",
+   "xid": 670
+  },
+  {
+   "s": "C",
+   "do": "subxact",
+   "sql": "SELECT a.application_name AS session, s.subxact_count, s.subxact_overflowed\nFROM pg_stat_get_backend_idset() AS b(id)\nJOIN pg_stat_activity AS a ON a.pid = pg_stat_get_backend_pid(b.id),\n     pg_stat_get_backend_subxact(b.id) AS s\nWHERE a.application_name = 'P';",
+   "count": 1,
+   "overflowed": false
+  },
+  {
+   "s": "P",
+   "do": "loop",
+   "sql": "DO $$\nBEGIN\n  FOR i IN 1..70 LOOP\n    BEGIN  -- a block with an EXCEPTION clause runs as a subtransaction\n      INSERT INTO items VALUES (100 + i);\n    EXCEPTION WHEN unique_violation THEN NULL;\n    END;\n  END LOOP;\nEND $$;",
+   "n": 70
+  },
+  {
+   "s": "T",
+   "do": "write",
+   "sql": "INSERT INTO items VALUES (9) RETURNING xmin;",
+   "xid": 741
+  },
+  {
+   "s": "C",
+   "do": "subxact",
+   "sql": "SELECT a.application_name AS session, s.subxact_count, s.subxact_overflowed\nFROM pg_stat_get_backend_idset() AS b(id)\nJOIN pg_stat_activity AS a ON a.pid = pg_stat_get_backend_pid(b.id),\n     pg_stat_get_backend_subxact(b.id) AS s\nWHERE a.application_name = 'P';",
+   "count": 64,
+   "overflowed": true
+  },
+  {
+   "s": "C",
+   "do": "count",
+   "sql": "SELECT pg_current_snapshot(), count(*) AS visible,\n       count(*) FILTER (WHERE id > 100) AS from_the_loop FROM items;",
+   "snapshot": "669:742:669",
+   "visible": 6,
+   "from_the_loop": 0
+  },
+  {
+   "s": "P",
+   "do": "commit",
+   "sql": "COMMIT;"
+  },
+  {
+   "s": "C",
+   "do": "count",
+   "sql": "SELECT pg_current_snapshot(), count(*) AS visible,\n       count(*) FILTER (WHERE id > 100) AS from_the_loop FROM items;",
+   "snapshot": "742:742:",
+   "visible": 78,
+   "from_the_loop": 70
+  },
+  {
+   "s": "C",
+   "do": "loop-xids",
+   "sql": "SELECT min(xmin::text::int) AS first, max(xmin::text::int) AS last,\n       count(DISTINCT xmin::text) AS xids FROM items WHERE id > 100;",
+   "first": 671,
+   "last": 740,
+   "n": 70
+  }
+ ]
+}

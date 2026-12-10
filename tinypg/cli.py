@@ -2117,6 +2117,240 @@ def cmd_trace_versions(args):
     return 0
 
 
+# ---- lesson 11: snapshots ----
+
+def replay_snapshots(fixture, on_event=None):
+    """Lesson 11: run the recorded sessions through tinypg's proc array.
+    The xid counter starts at the first recorded insert's xid, with every
+    earlier transaction finished. on_event(ev, got, same, world) is called
+    after each statement; got is tinypg's answer to what the recording
+    shows. Returns True if every answer matched."""
+    import re
+    from .snapshot import Backend, READ_COMMITTED, REPEATABLE_READ, new_world, row_visible
+    events = fixture["events"]
+    first = next(ev["xid"] for ev in events if ev["do"] == "write")
+    procs, gen, subtrans = new_world(first)
+    world = {"procs": procs, "gen": gen, "backends": {}, "rows": {}, "events": []}
+    backends, rows = world["backends"], world["rows"]
+    ok = True
+
+    def backend(name):
+        if name not in backends:
+            backends[name] = Backend(name, procs, gen, subtrans)
+        return backends[name]
+
+    def visible(b, snap):
+        top = (lambda x: subtrans.topmost(x, snap.xmin))
+        return sorted(i for i, x in rows.items() if row_visible(x, b, snap, gen.clog, top))
+
+    for ev in events:
+        b, do, got, want = backend(ev["s"]), ev["do"], None, None
+        if do == "none":
+            continue
+        if do == "begin":
+            b.begin(READ_COMMITTED)
+        elif do == "begin rr":
+            b.begin(REPEATABLE_READ)
+        elif do == "commit":
+            b.commit()
+        elif do == "rollback":
+            b.rollback()
+        elif do == "savepoint":
+            b.savepoint(ev["sql"].split()[1].rstrip(";"))
+        elif do == "write":
+            snap, xid = b.run("write")
+            rows[int(re.search(r"VALUES \((\d+)\)", ev["sql"]).group(1))] = xid
+            got, want = xid, ev["xid"]
+        elif do in ("read", "count"):
+            snap = b.run("read")
+            vis = visible(b, snap)
+            if do == "read":
+                got = (snap.text(), vis)
+                want = (ev["snapshot"], ev["visible"])
+            else:
+                got = (snap.text(), len(vis), sum(1 for i in vis if i > 100))
+                want = (ev["snapshot"], ev["visible"], ev["from_the_loop"])
+            world["snapshot"] = snap
+        elif do == "loop":
+            b.statement()
+            xids = []
+            for i in range(1, ev["n"] + 1):      # BEGIN ... EXCEPTION blocks
+                b.savepoint("loop")
+                xids.append(b.write())
+                rows[100 + i] = xids[-1]
+                b.release("loop")
+            b.end_statement()
+            world["loop"] = xids
+        elif do == "loop-xids":
+            b.run("read")
+            xids = world["loop"]
+            got, want = (min(xids), max(xids), len(set(xids))), (ev["first"], ev["last"], ev["n"])
+        elif do == "subxact":
+            p = backends["P"].proc
+            got, want = (len(p.subxids), p.overflowed), (ev["count"], ev["overflowed"])
+        elif do == "activity":
+            b.run("read")
+            got = [[n, str(backends[n].proc.xid or ""), str(backends[n].proc.xmin or ""),
+                    "idle in transaction" if backends[n].tx else "idle"]
+                   for n, *_ in ev["rows"]]
+            want = ev["rows"]
+        else:
+            raise ValueError(do)
+        same = got == want
+        ok &= same
+        if on_event:
+            on_event(ev, got, same, world)
+    return ok
+
+
+def cmd_snapshots(args):
+    """Lesson 11: the recorded sessions replayed by tinypg; each snapshot,
+    the rows it sees, and the other answers compared with PostgreSQL's."""
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+
+    def show(ev, got, same, world):
+        import re
+        do = ev["do"]
+        sql = {"write": "INSERT row {}", "read": "SELECT",
+               "count": "SELECT count", "loop": "DO: 70 subxacts",
+               "subxact": "backend_subxact()", "activity": "pg_stat_activity",
+               "loop-xids": "the loop's xmins"}.get(do, ev["sql"].rstrip(";"))
+        if do == "write":
+            sql = sql.format(re.search(r"VALUES \((\d+)\)", ev["sql"]).group(1))
+        if got is None:
+            print(f"{ev['s']}  {sql}")
+            return
+        if do == "write":
+            text = f"xid {got}"
+        elif do == "read":
+            text = f"snapshot {got[0]}, sees {','.join(map(str, got[1]))}"
+        elif do == "count":
+            text = f"snapshot {got[0]}, sees {got[1]} rows ({got[2]} from the loop)"
+        elif do == "loop-xids":
+            text = f"loop xids {got[0]} to {got[1]}, {got[2]} of them"
+        elif do == "subxact":
+            text = f"P caches {got[0]}, overflowed: {'yes' if got[1] else 'no'}"
+        else:
+            text = "; ".join(f"{n}: xid {x or '-'}, xmin {m or '-'}" for n, x, m, _ in got)
+        print(f"{ev['s']}  {sql:<18}  {text}  " + ("(same)" if same else "(DIFFERENT)"))
+
+    print("session, statement, and tinypg's answer: (same) where PostgreSQL's was the same")
+    ok = replay_snapshots(fixture, show)
+    return 0 if ok else 1
+
+
+def cmd_trace_snapshots(args):
+    """Lesson 11's figure: the sessions of the recording up to the end of
+    S's transaction (outputs 01 to 06), replayed by tinypg. Each frame is
+    the state after one statement: the xids and how each ended so far, and
+    for each session holding a snapshot, how that snapshot classes every
+    xid. The loop of 07 has too many xids to draw."""
+    from .clog import ABORTED, COMMITTED
+    from .snapshot import REPEATABLE_READ, xid_in_mvcc_snapshot
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+    events = fixture["events"]
+    stop = next(i for i, ev in enumerate(events) if ev["s"] == "P")
+    shown = [ev["xid"] for ev in events[:stop] if ev["do"] == "write"]
+    frames, last, writer = [], {}, {}
+
+    def caption(ev, got, same, world):
+        s, do = ev["s"], ev["do"]
+        b, procs = world["backends"][s], world["procs"]
+        pg = " PostgreSQL's answer: the same." if same else " PostgreSQL's answer: DIFFERENT."
+        if do == "begin":
+            return f"{s}: BEGIN, READ COMMITTED. No snapshot and no xid yet."
+        if do == "begin rr":
+            return (f"{s}: BEGIN ISOLATION LEVEL REPEATABLE READ. Still no snapshot: the"
+                    " transaction's first statement takes it.")
+        if do == "write":
+            if b.tx is None:
+                return (f"{s} inserts row {writer[got][1]} and gets xid {got}, then commits at"
+                        f" once (autocommit): latestCompletedXid is now"
+                        f" {procs.latest_completed}." + pg)
+            return (f"{s} inserts row {writer[got][1]} and gets xid {got}. Its transaction stays"
+                    " open, so the xid is running." + pg)
+        if do in ("commit", "rollback"):
+            verb = "commits" if do == "commit" else "rolls back"
+            text = f"{s} {verb}"
+            if b.last_latest:
+                text += (f": xid {b.last_latest} leaves the proc array, and latestCompletedXid"
+                         f" is now {procs.latest_completed}")
+                if do == "rollback":
+                    text += ". An abort counts as completed too"
+            else:
+                text += ": it had no xid, so no other snapshot changes"
+            return text + "."
+        if do == "activity":
+            return ("C asks pg_stat_activity: between statements Q (READ COMMITTED) holds no xmin,"
+                    f" and R (REPEATABLE READ) holds {got[1][2]}, its snapshot's xmin." + pg)
+        snap = b.snapshot
+        if b.isolation == REPEATABLE_READ and b.tx and b.reads > 1:
+            return (f"{s} reads again with the snapshot of its first statement, {snap.text()},"
+                    f" so it still sees rows {', '.join(map(str, got[1]))}." + pg)
+        if snap.xmin == snap.xmax:
+            xmin = "xmin = xmax, since no xid below xmax is running"
+        else:
+            xmin = (f"xmin = {snap.xmin}, the oldest xid still running"
+                    + (", its own" if b.is_current(snap.xmin) else ""))
+        return (f"{s} reads, with a new snapshot: {snap.text()}. xmax = latestCompletedXid + 1"
+                f" = {snap.xmax}; {xmin}; xip, the other sessions' running xids below xmax: "
+                + (", ".join(map(str, snap.xip)) or "none")
+                + f". It sees rows {', '.join(map(str, got[1]))}." + pg)
+
+    def on_event(ev, got, same, world):
+        import re
+        backends, gen = world["backends"], world["gen"]
+        b, do, s = backends[ev["s"]], ev["do"], ev["s"]
+        if do == "write":
+            writer[got] = (s, int(re.search(r"VALUES \((\d+)\)", ev["sql"]).group(1)))
+        if do in ("begin", "begin rr"):
+            b.reads = 0
+        if do == "read":
+            b.reads = getattr(b, "reads", 0) + 1
+            last[s] = (b.snapshot, list(got[1]))
+        if do in ("commit", "rollback") or (do == "write" and b.tx is None):
+            last.pop(s, None)
+        for name in [n for n in last if n != s and backends[n].tx is None]:
+            del last[name]          # a statement of its own: its snapshot is gone
+        xids = []
+        for x in shown:
+            if x not in writer:
+                xids.append({"xid": x, "status": "unused", "who": ""})
+                continue
+            running = any(bb.proc.xid == x for bb in backends.values())
+            st = gen.clog.get(x)
+            xids.append({"xid": x, "who": f"{writer[x][0]}: row {writer[x][1]}",
+                         "status": "running" if running else
+                         {COMMITTED: "committed", ABORTED: "aborted"}.get(st, "running")})
+        sess = []
+        for name, (snap, vis) in last.items():
+            bb = backends[name]
+            cells = []
+            for x in shown:
+                if bb.is_current(x):
+                    cells.append("own")
+                elif xid_in_mvcc_snapshot(x, snap):
+                    cells.append("running" if x in snap.xip else "after")
+                elif x not in writer:
+                    cells.append("unused")
+                else:
+                    cells.append({COMMITTED: "committed", ABORTED: "aborted"}[gen.clog.get(x)])
+            level = ("repeatable read" if bb.isolation == REPEATABLE_READ else
+                     "read committed") if bb.tx else "one statement"
+            sess.append({"name": name, "level": level, "snap": snap.text(),
+                         "xmin": snap.xmin, "xmax": snap.xmax, "xip": list(snap.xip),
+                         "sees": vis, "cells": cells, "holds": bb.proc.xmin or None,
+                         "c": "new" if name == s and do == "read" else ""})
+        frames.append({"caption": caption(ev, got, same, world), "next": gen.next_xid,
+                       "latest": world["procs"].latest_completed, "xids": xids,
+                       "sessions": sess})
+
+    replay_snapshots(dict(fixture, events=events[:stop]), on_event)
+    print(json.dumps({"frames": frames}))
+    return 0
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="python3 -m tinypg")
     sub = p.add_subparsers(required=True)
@@ -2182,6 +2416,12 @@ def main(argv=None):
     s = sub.add_parser("trace-versions", help="lesson 10's page through its statements, as JSON")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_trace_versions)
+    s = sub.add_parser("snapshots", help="lesson 11: the recorded sessions' snapshots, replayed")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_snapshots)
+    s = sub.add_parser("trace-snapshots", help="lesson 11's sessions and snapshots, as JSON")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_trace_snapshots)
     s = sub.add_parser("trace-wal", help="lesson 6's WAL steps, as JSON")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_trace_wal)
