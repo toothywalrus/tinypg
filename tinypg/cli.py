@@ -2433,7 +2433,7 @@ def cmd_trace_snapshots(args):
         snap = b.snapshot
         if b.isolation == REPEATABLE_READ and b.tx and b.reads > 1:
             return (f"{s} reads again with the snapshot of its first statement, {snap.text()},"
-                    f" so it still sees rows {', '.join(map(str, got[1]))}." + pg)
+                    f" so it still sees {rows(got[1])}." + pg)
         if snap.xmin == snap.xmax:
             xmin = "xmin = xmax, since no xid below xmax is running"
         else:
@@ -2442,7 +2442,10 @@ def cmd_trace_snapshots(args):
         return (f"{s} reads, with a new snapshot: {snap.text()}. xmax = latestCompletedXid + 1"
                 f" = {snap.xmax}; {xmin}; xip, the other sessions' running xids below xmax: "
                 + (", ".join(map(str, snap.xip)) or "none")
-                + f". It sees rows {', '.join(map(str, got[1]))}." + pg)
+                + f". It sees {rows(got[1])}." + pg)
+
+    def rows(ids):
+        return ("row " if len(ids) == 1 else "rows ") + ", ".join(map(str, ids))
 
     def on_event(ev, got, same, world):
         import re
