@@ -23,6 +23,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import tempfile
 
 from .heapfile import HeapFile
@@ -1257,7 +1258,6 @@ def cmd_trace_recovery(args):
     them so far), the table's block 1 as the crash left it in the file, and
     as it is in tinypg's buffer after the record."""
     from .checksum import page_is_verified
-    from .heaptuple import read_header
     from .page import LP_NORMAL
     from .recovery import NEEDS_REDO, RESTORED
     from .wal import lsn_text, page_lsn
@@ -2385,6 +2385,176 @@ def cmd_visibility(args):
     return 0 if ok else 1
 
 
+def wal_plan(description):
+    """The redirected, dead and unused arrays and the conflict horizon from
+    pg_walinspect's description of a PRUNE_ON_ACCESS record."""
+    def arr(name):
+        m = re.search(name + r": \[([^]]*)\]", description)
+        return [x.strip() for x in m.group(1).split(",")] if m else []
+    return {"horizon": int(re.search(r"snapshotConflictHorizon: (\d+)", description).group(1)),
+            "redirected": [tuple(map(int, x.split("->"))) for x in arr("redirected")],
+            "dead": [int(x) for x in arr("dead")], "unused": [int(x) for x in arr("unused")]}
+
+
+def replay_pruning(fixture, on_event=None):
+    """Lesson 13's fixture replayed: the sessions run by lesson 11's Backend
+    on a proc array that keeps each backend's horizon bounds. Each
+    statement that scans the table first gets heap_page_prune_opt() on the
+    page PostgreSQL had just before it; whether it pruned must match the
+    WAL (a PRUNE_ON_ACCESS record or none), and so must the plan. A read
+    then checks the page with lesson 12's scan, and the page must be
+    PostgreSQL's after the read, byte for byte but for pd_lsn and the
+    checksum. The index read follows the index's TIDs through the HOT
+    chains. on_event(ev, result, same) for each statement on the table."""
+    from .prune import Horizons, hot_search, prune_opt
+    from .snapshot import READ_COMMITTED, REPEATABLE_READ, Backend, new_world
+    from .visibility import Hints, Reader, satisfies_mvcc, scan_page
+    events = fixture["events"]
+    first = next(ev["xid"] for ev in events if ev["do"] == "write")
+    _, gen, subtrans = new_world(first)
+    procs = Horizons(first - 1, fixture["oldest_xid"])
+    backends = {}
+    desc = make_desc(["int4", "int4", "text"])
+    ok = True
+
+    def backend(name):
+        if name not in backends:
+            backends[name] = Backend(name, procs, gen, subtrans)
+        return backends[name]
+
+    def row(page, off):
+        rid, balance, _ = deform_tuple(page.get_item(off), desc)
+        return rid, balance
+
+    for ev in events:
+        b, do = backend(ev["s"]), ev["do"]
+        if do == "none":
+            continue
+        if do in ("begin", "begin rr"):
+            b.begin(REPEATABLE_READ if do == "begin rr" else READ_COMMITTED)
+            continue
+        if do == "commit":
+            b.commit()
+            continue
+        if do == "rollback":
+            b.rollback()
+            continue
+        if do == "snapshot":
+            ok &= b.run("read").text() == ev["snapshot"]
+            continue
+        implicit = b._implicit()
+        snap = b.statement()
+        reader = Reader(snap, b.is_current, gen.clog.get)
+        scans = not ev["sql"].startswith("INSERT")      # an INSERT reads no page
+        page = Page(bytearray.fromhex(ev["before"])) if scans else None
+        decision = prune_opt(page, reader, procs, b.proc, read_only=do != "write") \
+            if scans else None
+        pruned = bool(decision and decision.plan and decision.plan.do_prune)
+        same = pruned == any(t == "PRUNE_ON_ACCESS" for t, _ in ev["heap2"])
+        if pruned:
+            want = wal_plan(next(d for t, d in ev["heap2"] if t == "PRUNE_ON_ACCESS"))
+            plan = decision.plan
+            same &= want == {"horizon": plan.conflict_xid, "redirected": plan.redirected,
+                             "dead": plan.dead, "unused": plan.unused}
+        result = {"snapshot": snap.text(), "decision": decision, "page": page}
+        if do == "write":
+            xid = b.write()
+            same &= xid == ev["xid"]
+        elif do == "read":
+            visible, _, _ = scan_page(page, reader)
+            seen = [row(page, off) for off in visible]      # a seq scan: line pointer order
+            result["visible"] = seen
+            same &= [f"{i}:{bal}" for i, bal in seen] == ev["visible"]
+            same &= snap.text() == ev["snapshot"]
+        elif do == "index read":
+            def visible(off):
+                lp = page.item_id(off)
+                h = read_header(page.data[lp.off:lp.off + SIZEOF_HEAP_TUPLE_HEADER])
+                hints = Hints(reader, page.header().lsn)
+                ok_, _ = satisfies_mvcc(h, reader, hints)
+                return ok_
+            wanted = {int(x) for x in re.findall(r"\d+", ev["sql"].split("IN")[1])}
+            found = []
+            for ctid, key in fixture["index"]:
+                if key in wanted:
+                    off, path = hot_search(page, int(ctid.strip("()").split(",")[1]), visible)
+                    if off is not None:
+                        found.append((ctid, path, off) + row(page, off))
+            result["found"] = found
+            same &= [[f"(0,{off})", str(i), str(bal)] for _, _, off, i, bal in found] \
+                == ev["rows"]
+        b.end_statement()
+        if implicit:
+            b.commit()
+        if do != "write":
+            same &= masked(page.data) == masked(bytes.fromhex(ev["after"]))
+        ok &= same
+        if on_event:
+            on_event(ev, result, same)
+    return ok
+
+
+def cmd_pruning(args):
+    """Lesson 13: each recorded statement on the table, replayed: whether
+    heap_page_prune_opt() pruned and why not, the plan when it did, and for
+    the reads the page afterwards, compared with PostgreSQL's."""
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+
+    def what(ev):
+        sql = ev["sql"]
+        if sql.startswith("SELECT pg_current_snapshot()"):
+            return "SELECT (seq scan)"
+        if sql.startswith("SELECT ctid"):
+            return "SELECT (index scan)"
+        return sql.split(" RETURNING")[0].replace(", repeat('x', 700)", ", ...")
+
+    def show(ev, r, same):
+        d = r["decision"]
+        print(f"{ev['s']}  {what(ev)}")
+        if d is None:
+            print("   no scan, no pruning")
+        elif d.why == "no prune_xid":
+            print("   pd_prune_xid is 0: nothing to prune")
+        else:
+            horizon = f"horizon {d.horizon}" + (" (recomputed)" if d.recomputed else "")
+            if d.why == "prune_xid not removable":
+                print(f"   pd_prune_xid {d.prune_xid}, {horizon}: not removable yet")
+            elif d.plan is None:
+                print(f"   pd_prune_xid {d.prune_xid}, {horizon}: removable;"
+                      f" {d.why.replace('free space', 'but room')}")
+            else:
+                p = d.plan
+                print(f"   pd_prune_xid {d.prune_xid}, {horizon}: removable;"
+                      f" room {d.free} < 819: prune")
+                verdicts = ", ".join(f"{off} {v}" for off, v in sorted(p.htsv.items()))
+                print(f"   tuples: {verdicts}")
+                parts = []
+                if p.redirected:
+                    parts.append("redirect " + ", ".join(f"{a}->{t}" for a, t in p.redirected))
+                if p.dead:
+                    parts.append("dead " + ", ".join(map(str, p.dead)))
+                if p.unused:
+                    parts.append("unused " + ", ".join(map(str, p.unused)))
+                h = r["page"].header()
+                print(f"   {'; '.join(parts)}; conflict horizon {p.conflict_xid}")
+                print(f"   after: pd_prune_xid {h.prune_xid}, lower {h.lower}, upper {h.upper},"
+                      f" room {r['page'].heap_free_space()}"
+                      + (", all-visible" if p.do_set_vm else ""))
+        if "visible" in r:
+            print("   sees " + ", ".join(f"{i}:{bal}" for i, bal in r["visible"]))
+        if "found" in r:
+            for ctid, path, off, i, bal in r["found"]:
+                print(f"   index {ctid} -> lp {' -> '.join(map(str, path))}: row {i}, {bal}")
+        print("   " + ("(same)" if same else "(DIFFERENT)"))
+
+    print("each statement on the table: heap_page_prune_opt() and what it did (room:"
+          " PageGetHeapFreeSpace(), the free space less one line pointer);"
+          " (same) where PostgreSQL's WAL, rows and page agree")
+    ok = replay_pruning(fixture, show)
+    return 0 if ok else 1
+
+
 def cmd_trace_snapshots(args):
     """Lesson 11's figure: the sessions of the recording up to the end of
     S's transaction (outputs 01 to 06), replayed by tinypg. Each frame is
@@ -2573,6 +2743,9 @@ def main(argv=None):
     s = sub.add_parser("visibility", help="lesson 12: the recorded reads, tuple by tuple")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_visibility)
+    s = sub.add_parser("pruning", help="lesson 13: heap_page_prune_opt() on the recorded reads")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_pruning)
     s = sub.add_parser("trace-wal", help="lesson 6's WAL steps, as JSON")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_trace_wal)
