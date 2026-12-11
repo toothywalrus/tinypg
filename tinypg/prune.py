@@ -30,6 +30,14 @@ HeapTupleSatisfiesVacuumHorizon(); heap_page_prune_opt() and the prune
 planner, executor and PageRepairFragmentation(), byte for byte;
 heap_hot_search_buffer().
 
+VACUUM (lesson 14) calls the same planner with two more things: the
+OldestXmin it computed when it started, so that a deleter older than that
+is always DEAD, and, for a table without indexes, permission to mark dead
+line pointers unused at once. The plan then also counts what VACUUM
+reports (tuples removed, live, dead but not yet removable) and lists the
+LP_DEAD line pointers left on the page, old and new, whose index entries
+VACUUM must delete.
+
 Left out: freezing (VACUUM's part of heap_page_prune_and_freeze()), the
 visibility map itself (setting a page all-visible here only sets
 PD_ALL_VISIBLE and clears pd_prune_xid; the map's bit, the fast path for
@@ -49,7 +57,7 @@ from .heaptuple import SIZEOF_HEAP_TUPLE_HEADER, read_header
 from .page import (BLCKSZ, ITEM_ID, LP_DEAD, LP_NORMAL, LP_REDIRECT, LP_UNUSED,
                    PD_ALL_VISIBLE, PD_HAS_FREE_LINES, PD_PAGE_FULL, SIZE_OF_ITEM_ID,
                    SIZE_OF_PAGE_HEADER, maxalign, pack_item_id)
-from .snapshot import INVALID_XID, ProcArray
+from .snapshot import INVALID_XID, ProcArray, xid_precedes
 from .versions import (HEAP_HOT_UPDATED, HEAP_ONLY_TUPLE, HEAP_XMAX_COMMITTED,
                        HEAP_XMAX_INVALID, HEAP_XMIN_COMMITTED, HEAP_XMIN_INVALID)
 from .visibility import INFOMASK_AT, Hints, xmax_is_locked_only, xmin_committed, xmin_invalid
@@ -219,8 +227,12 @@ class Plan:
     the page's next pd_prune_xid; the newest xid whose effects it removes
     (snapshotConflictHorizon, for standbys); and each tuple's verdict."""
 
-    def __init__(self):
+    def __init__(self, mark_unused_now=False):
         self.redirected, self.dead, self.unused = [], [], []
+        self.mark_unused_now = mark_unused_now
+        self.deadoffsets = []           # LP_DEAD after the prune, for VACUUM
+        self.ndeleted = self.live_tuples = self.recently_dead_tuples = 0
+        self.hastup = False
         self.htsv = {}
         self.processed = set()
         self.new_prune_xid = INVALID_XID
@@ -231,19 +243,37 @@ class Plan:
         self.conflict_xid = INVALID_XID
         self.do_prune = self.do_hint_prune = self.do_set_vm = False
 
-    # the heap_prune_record_*() functions
-    def redirect(self, off, to):
+    # the heap_prune_record_*() functions; was_normal: the line pointer
+    # held a tuple, which counts as deleted (not a redirect changing)
+    def redirect(self, off, to, was_normal=True):
         self.processed.add(off)
         self.redirected.append((off, to))
+        self.ndeleted += was_normal
+        self.hastup = True
 
-    def mark_dead(self, off):
+    def mark_dead(self, off, was_normal=True):
+        """heap_prune_record_dead_or_unused(): LP_DEAD, or LP_UNUSED at once
+        when VACUUM says no index can point at it."""
+        if self.mark_unused_now:
+            self.mark_unused(off, was_normal)
+            return
         self.processed.add(off)
         self.dead.append(off)
+        self.deadoffsets.append(off)
         self.lpdead_items += 1
+        self.ndeleted += was_normal
 
-    def mark_unused(self, off):
+    def mark_unused(self, off, was_normal=True):
         self.processed.add(off)
         self.unused.append(off)
+        self.ndeleted += was_normal
+
+    def unchanged_dead(self, off):
+        """heap_prune_record_unchanged_lp_dead(): an LP_DEAD line pointer an
+        earlier prune left, still waiting for VACUUM."""
+        self.processed.add(off)
+        self.deadoffsets.append(off)
+        self.lpdead_items += 1
 
     def prunable(self, xid):
         if self.new_prune_xid == INVALID_XID or xid < self.new_prune_xid:
@@ -251,8 +281,13 @@ class Plan:
 
     def unchanged_normal(self, page, off):
         self.processed.add(off)
+        self.hastup = True
         t = _header(page, off)
         verdict = self.htsv[off]
+        if verdict in (LIVE, DELETE_IN_PROGRESS):
+            self.live_tuples += 1
+        elif verdict == RECENTLY_DEAD:
+            self.recently_dead_tuples += 1
         if verdict == LIVE:
             if not xmin_committed(t["infomask"]):
                 self.set_all_visible = False
@@ -280,13 +315,15 @@ def _header(page, off):
     return read_header(page.data[lp.off:lp.off + SIZEOF_HEAP_TUPLE_HEADER])
 
 
-def plan_prune(page, reader, procs, me, set_vm=False):
+def plan_prune(page, reader, procs, me, set_vm=False, oldest_xmin=None,
+               mark_unused_now=False):
     """prune_freeze_plan(): every tuple classified, from the last line
     pointer down; then each chain walked from its root, roots in
     ascending order; then the heap-only tuples no chain reached. A
-    RECENTLY_DEAD tuple counts as DEAD if its deleter is older than the
-    backend's horizon (heap_prune_satisfies_vacuum())."""
-    plan = Plan()
+    RECENTLY_DEAD tuple counts as DEAD if its deleter is older than
+    VACUUM's oldest_xmin, when there is one, or than the backend's horizon
+    (heap_prune_satisfies_vacuum())."""
+    plan = Plan(mark_unused_now)
     plan.set_all_visible = set_vm
     hints = Hints(reader, page.header().lsn)
     maxoff = page.max_offset()
@@ -297,14 +334,18 @@ def plan_prune(page, reader, procs, me, set_vm=False):
             plan.processed.add(off)
             continue
         if lp.flags == LP_DEAD:
-            plan.processed.add(off)
-            plan.lpdead_items += 1
+            if mark_unused_now:
+                plan.mark_unused(off, was_normal=False)
+            else:
+                plan.unchanged_dead(off)
             continue
         if lp.flags == LP_REDIRECT:
             roots.append(off)
             continue
         verdict, dead_after = satisfies_vacuum(page, off, reader, procs, hints)
-        if verdict == RECENTLY_DEAD and procs.is_removable(me, dead_after)[0]:
+        if verdict == RECENTLY_DEAD and (
+                oldest_xmin is not None and xid_precedes(dead_after, oldest_xmin)
+                or procs.is_removable(me, dead_after)[0]):
             verdict = DEAD
         plan.htsv[off] = verdict
         (heap_only if is_heap_only(_header(page, off)) else roots).append(off)
@@ -359,7 +400,7 @@ def prune_chain(page, maxoff, root, plan, status):
             break
         off, prior_xmax = t["ctid"][1], t["xmax"]
     if not ended and rootlp.flags == LP_REDIRECT and len(chain) < 2:
-        plan.mark_dead(root)            # a redirect to nothing
+        plan.mark_dead(root, was_normal=False)      # a redirect to nothing
         return
     if ndeadchain == 0:
         start = 0
@@ -369,11 +410,11 @@ def prune_chain(page, maxoff, root, plan, status):
         for off in chain[start:]:
             plan.unchanged_normal(page, off)
     elif ndeadchain == len(chain):
-        plan.mark_dead(root)
+        plan.mark_dead(root, was_normal=rootlp.flags == LP_NORMAL)
         for off in chain[1:]:
             plan.mark_unused(off)
     else:
-        plan.redirect(root, chain[ndeadchain])
+        plan.redirect(root, chain[ndeadchain], was_normal=rootlp.flags == LP_NORMAL)
         for off in chain[1:ndeadchain]:
             plan.mark_unused(off)
         for off in chain[ndeadchain:]:
@@ -511,11 +552,13 @@ def prune_opt(page, reader, procs, me, read_only=False, fillfactor=HEAP_DEFAULT_
     return Decision(None, prune_xid, v.maybe_needed, recomputed, free, plan)
 
 
-def prune_and_freeze(page, reader, procs, me, set_vm=False):
+def prune_and_freeze(page, reader, procs, me, set_vm=False, oldest_xmin=None,
+                     mark_unused_now=False):
     """heap_page_prune_and_freeze() without freezing: plan, then change
     the page in its order: pd_prune_xid, the line pointers and the
-    compaction, PD_ALL_VISIBLE."""
-    plan = plan_prune(page, reader, procs, me, set_vm)
+    compaction, PD_ALL_VISIBLE. oldest_xmin and mark_unused_now are
+    VACUUM's (plan_prune())."""
+    plan = plan_prune(page, reader, procs, me, set_vm, oldest_xmin, mark_unused_now)
     if (plan.set_all_visible and plan.newest_live_xid != INVALID_XID
             and not procs.is_removable(me, plan.newest_live_xid)[0]):
         plan.set_all_visible = False

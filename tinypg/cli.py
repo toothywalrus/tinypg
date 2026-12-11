@@ -28,6 +28,7 @@ snapshots     lesson 11: the recorded sessions' snapshots, replayed
 trace-snapshots  lesson 11's sessions and snapshots, as JSON
 visibility    lesson 12: the recorded reads, tuple by tuple
 pruning       lesson 13: heap_page_prune_opt() on the recorded reads
+vacuum        lesson 14: the recorded VACUUMs, phase by phase
 """
 
 import argparse
@@ -2567,6 +2568,176 @@ def cmd_pruning(args):
     return 0 if ok else 1
 
 
+def vacuum_wal(rows):
+    """A VACUUM's WAL records as the recorder saved them (start LSN,
+    relation, block, type, description), one entry per record: its type
+    and description, and the arrays and flags in the description."""
+    recs, seen = [], set()
+    for start, rel, blk, rtype, desc in rows:
+        if rtype == "FPI_FOR_HINT" or start in seen:
+            continue
+        seen.add(start)
+        r = {"type": rtype, "rel": rel, "description": desc}
+        if rtype.startswith("PRUNE_"):
+            r.update(wal_plan(desc.replace(", isCatalogRel", "snapshotConflictHorizon: 0,"
+                                           " isCatalogRel", 1) if desc.startswith(",") else desc))
+            m = re.search(r"vm_flags: 0x(\w+)", desc)
+            r["vm_flags"] = int(m.group(1), 16) if m else 0
+        if rtype == "VACUUM":
+            m = re.search(r"deleted: \[([^]]*)\]", desc)
+            r["deleted"] = [int(x) for x in m.group(1).split(",") if x.strip()]
+        recs.append(r)
+    return recs
+
+
+def replay_vacuum(fixture, on_event=None):
+    """Lesson 14's fixture replayed: the sessions run by lesson 11's Backend
+    on lesson 13's proc array; at each VACUUM of accounts, tinypg's VACUUM
+    runs on the page and the index entries PostgreSQL had just before it,
+    with OldestXmin from tinypg's own proc array. Its report lines must be
+    in PostgreSQL's VACUUM (VERBOSE) output; its page must be PostgreSQL's
+    after the VACUUM, byte for byte but for pd_lsn and the checksum; its
+    index entries must be the ones left; and its three phases must match
+    the WAL records (the first pass's PRUNE_VACUUM_SCAN, the B-tree's
+    VACUUM, the second pass's PRUNE_VACUUM_CLEANUP). For the other table
+    only the bypass decision is checked, from the counts PostgreSQL
+    printed. on_event(ev, result, same) for each VACUUM."""
+    from .clog import ABORTED, COMMITTED
+    from .prune import Horizons
+    from .snapshot import READ_COMMITTED, REPEATABLE_READ, Backend, new_world
+    from .vacuum import Index, VacuumVis, bypass_index_vacuuming, heap_vacuum_rel, oldest_xmin
+    from .visibility import Reader
+    events = fixture["events"]
+    first = next(ev["xid"] for ev in events if ev["do"] == "write")
+    _, gen, subtrans = new_world(first)
+    procs = Horizons(first - 1, fixture["oldest_xid"])
+    backends = {}
+    ok = True
+
+    def backend(name):
+        if name not in backends:
+            backends[name] = Backend(name, procs, gen, subtrans)
+        return backends[name]
+
+    def tid(text):
+        return tuple(int(x) for x in text.strip("()").split(","))
+
+    for ev in events:
+        do = ev["do"]
+        if do == "none":
+            continue
+        if do == "vacuum":
+            cutoff = oldest_xmin(procs)
+            vis = VacuumVis(procs, cutoff)
+            reader = Reader(None, lambda x: False, gen.clog.get)
+            verbose = ev["verbose"].splitlines()
+            result = {"cutoff": cutoff}
+            if ev["table"] != "accounts":
+                pages = int(re.search(r"pages: \d+ removed, (\d+) remain", ev["verbose"]).group(1))
+                lpdead = int(re.search(r"index scan \w+: (\d+) pages", ev["verbose"]).group(1))
+                bypass = bypass_index_vacuuming(pages, lpdead)
+                result["bypass"] = (pages, lpdead, bypass)
+                same = bypass == any(l.startswith("index scan bypassed:") for l in verbose)
+                same &= any(l.startswith(f"removable cutoff: {cutoff},") for l in verbose)
+            else:
+                page = Page(bytearray.fromhex(ev["before"]))
+                result["before"] = Page(bytes(page.data))
+                index = Index("accounts_pkey", [(tid(c), d) for c, d in ev["index_before"]])
+                report, (after,) = heap_vacuum_rel([page], [index], reader, vis)
+                result.update(page=page, report=report, index=after, index_before=index)
+                same = all(any(l.startswith(mine) or l.endswith(mine) for l in verbose)
+                           for mine in report.lines())
+                same &= masked(page.data) == masked(bytes.fromhex(ev["after"]))
+                same &= [(f"({b},{o})", d) for (b, o), d in after.entries] == \
+                    [tuple(x) for x in ev["index_after"]]
+                wal = vacuum_wal(ev["wal"])
+                result["wal"] = wal
+                (_, plan), = report.passes
+                scan = [r for r in wal if r["type"] == "PRUNE_VACUUM_SCAN"]
+                same &= [(r["redirected"], r["dead"], r["unused"], r["horizon"]) for r in scan] == \
+                    [(plan.redirected, plan.dead, plan.unused, plan.conflict_xid)]
+                same &= [r["deleted"] for r in wal if r["type"] == "VACUUM"] == \
+                    [report.index_deleted["accounts_pkey"]]
+                cleanup = [r for r in wal if r["type"] == "PRUNE_VACUUM_CLEANUP"]
+                same &= [(r["unused"], bool(r["vm_flags"]), r["horizon"]) for r in cleanup] == \
+                    [(u, av, newest if av else 0) for _, u, av, newest in report.cleanup]
+            ok &= same
+            if on_event:
+                on_event(ev, result, same)
+            continue
+        b = backend(ev["s"])
+        if do in ("begin", "begin rr"):
+            b.begin(REPEATABLE_READ if do == "begin rr" else READ_COMMITTED)
+        elif do == "commit":
+            b.commit()
+        elif do == "rollback":
+            b.rollback()
+        elif do == "snapshot":
+            ok &= b.run("read").text() == ev["snapshot"]
+        elif do == "write":
+            implicit = b._implicit()
+            b.statement()
+            ok &= b.write() == ev["xid"]
+            b.end_statement()
+            if implicit:
+                b.commit()
+    ok &= all(gen.clog.get(x) == {"committed": COMMITTED, "aborted": ABORTED}[v]
+              for x, v in fixture["status"].items())
+    return ok
+
+
+def cmd_vacuum(args):
+    """Lesson 14: each recorded VACUUM replayed by tinypg's VACUUM, and
+    compared with PostgreSQL's report, page, index entries and WAL."""
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+    fixture["status"] = {int(k): v for k, v in fixture["status"].items()}
+
+    def lps(page):
+        names = {0: "unused", 1: "normal", 2: "redirect", 3: "dead"}
+        return " ".join(f"{n}:{names[page.item_id(n).flags]}"
+                        for n in range(1, page.max_offset() + 1)
+                        if page.item_id(n).flags != 1)
+
+    def show(ev, r, same):
+        print(f"{ev['s']}  {ev['sql']}")
+        print(f"   OldestXmin {r['cutoff']} (tinypg's proc array)")
+        if "bypass" in r:
+            pages, lpdead, bypass = r["bypass"]
+            print(f"   {lpdead} of {pages} pages with LP_DEAD items; threshold"
+                  f" int({pages} * 0.02) = {int(pages * 0.02)}: "
+                  + ("bypass phases II and III" if bypass else "vacuum the indexes"))
+        else:
+            rep = r["report"]
+            (_, plan), = rep.passes
+            parts = []
+            if plan.redirected:
+                parts.append("redirect " + ", ".join(f"{a}->{t}" for a, t in plan.redirected))
+            if plan.dead:
+                parts.append("dead " + ", ".join(map(str, plan.dead)))
+            if plan.unused:
+                parts.append("unused " + ", ".join(map(str, plan.unused)))
+            print("   phase I, block 0: " + ("; ".join(parts) or "nothing to prune")
+                  + f"; dead items {plan.deadoffsets and sorted(plan.deadoffsets)}")
+            for name, deleted in rep.index_deleted.items():
+                print(f"   phase II, {name}: delete entries at {deleted}")
+            for blkno, unused, av, newest in rep.cleanup:
+                print(f"   phase III, block {blkno}: unused {unused}"
+                      + (f"; all-visible (newest live xmin {newest})" if av else
+                         "; not all-visible"))
+            h = r["page"].header()
+            print(f"   page: lower {h.lower}, upper {h.upper}, prune_xid {h.prune_xid},"
+                  f" flags {h.flags}; {lps(r['page'])}")
+            for line in rep.lines():
+                print(f"   | {line}")
+        print("   " + ("(same)" if same else "(DIFFERENT)"))
+
+    print("each VACUUM: tinypg's three phases; (same) where PostgreSQL's VERBOSE lines,"
+          " page (but pd_lsn and pd_checksum), index entries and WAL records agree")
+    ok = replay_vacuum(fixture, show)
+    return 0 if ok else 1
+
+
 def cmd_trace_snapshots(args):
     """Lesson 11's figure: the sessions of the recording up to the end of
     S's transaction (outputs 01 to 06), replayed by tinypg. Each frame is
@@ -2758,6 +2929,9 @@ def main(argv=None):
     s = sub.add_parser("pruning", help="lesson 13: heap_page_prune_opt() on the recorded reads")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_pruning)
+    s = sub.add_parser("vacuum", help="lesson 14: the recorded VACUUMs, replayed")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_vacuum)
     s = sub.add_parser("trace-wal", help="lesson 6's WAL steps, as JSON")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_trace_wal)
