@@ -32,6 +32,7 @@ vacuum        lesson 14: the recorded VACUUMs, phase by phase
 vm            lesson 15: the visibility map through the recorded steps
 freeze        lesson 16: the recorded freezing, and the xid jump
 btree         lesson 17: CREATE INDEX rebuilt by tinypg, and searches on its pages
+btinsert      lesson 18: the inserts of a session made again, splits and all
 """
 
 import argparse
@@ -3197,6 +3198,118 @@ def cmd_btree(args):
     return 0 if replay_btree_pages(fixture, show) else 1
 
 
+def wal_line(kind, d):
+    """A tinypg insert event as the B-tree WAL record PostgreSQL writes
+    for it, in the short form tools/record_btree_inserts.py gives
+    pg_waldump's lines: type, the description's numbers, @ the blocks."""
+    if kind == "insert":
+        if d["cblkno"] is None:
+            return f"INSERT_LEAF {d['offnum']} @{d['blkno']}"
+        return f"INSERT_UPPER {d['offnum']} @{d['blkno']},{d['cblkno']}"
+    if kind == "split":
+        blks = [d["blkno"], d["rblkno"]] + [b for b in (d["sibling"], d["cblkno"]) if b is not None]
+        return (f"SPLIT_{'L' if d['newitemonleft'] else 'R'} {d['level']} {d['firstrightoff']}"
+                f" {d['newitemoff']} 0 @{','.join(map(str, blks))}")
+    blks = [d["blkno"]] + ([] if d["lblkno"] is None else [d["lblkno"]]) + [0]
+    return f"NEWROOT {d['level']} @{','.join(map(str, blks))}"
+
+
+def heap_tids(runs):
+    return [(blk, off + n) for blk, off, count in runs for n in range(count)]
+
+
+def replay_btree_inserts(fixture, on_step=None, on_event=None):
+    """Lesson 18's fixture replayed. tinypg starts from the empty index's
+    metapage and makes each of the session's inserts in turn, with the
+    heap TIDs the rows got. After each, every page must be PostgreSQL's
+    (by a hash of the page without pd_lsn and pd_checksum, or byte for
+    byte where the fixture keeps it), and the WAL records PostgreSQL
+    wrote must be the ones tinypg's inserts, splits and new roots stand
+    for, in order. on_step(step, result, same) after each step;
+    on_event(kind, details, index) for every event, for traces."""
+    from .btinsert import Index, doinsert
+    pages = {0: Page(bytes.fromhex(fixture["empty"][0]))}
+    events = []
+
+    def record(kind, **d):
+        events.append(wal_line(kind, d))
+        if on_event:
+            on_event(kind, d, index)
+
+    splits = []
+
+    def record_split(kind, **d):
+        if kind == "split":
+            splits.append(d)
+        record(kind, **d)
+
+    index = Index(pages, record_split)
+    ok = True
+    for step in fixture["steps"]:
+        events.clear()
+        splits.clear()
+        keys = [2 * i + (1 if step["odd"] else 0) for i in range(step["first"], step["last"] + 1)]
+        for key, tid in zip(keys, heap_tids(step["tids"])):
+            doinsert(index, key, tid)
+        mine = [hashlib.sha256(masked(index.pages[b].data)).hexdigest()
+                for b in range(index.nblocks)]
+        theirs = step["pages"]
+        same_pages = sum(a == b for a, b in zip(mine, theirs)) if len(mine) == len(theirs) else 0
+        kept = all(masked(index.pages[int(b)].data) == masked(bytes.fromhex(h))
+                   for b, h in step["keep"].items())
+        wal = step["wal"]
+        same_wal = (len(events) == wal["records"] and
+                    hashlib.sha256("\n".join(events).encode()).hexdigest() == wal["sha256"])
+        same = same_pages == len(theirs) and kept and same_wal
+        ok &= same
+        if on_step:
+            on_step(step, {"keys": keys, "pages": len(theirs), "same_pages": same_pages,
+                           "kept": kept, "records": len(events), "same_wal": same_wal,
+                           "not_insert_leaf": [e for e in events
+                                               if not e.startswith("INSERT_LEAF")],
+                           "meta": index.meta(), "splits": list(splits)}, same)
+    return ok
+
+
+def cmd_btinsert(args):
+    """Lesson 18: the session's inserts made again by tinypg."""
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+
+    def show(step, r, same):
+        mark = "(same)" if same else "(DIFFERENT)"
+        keys = r["keys"]
+        what = f"key {keys[0]}" if len(keys) == 1 else \
+            f"{len(keys)} keys, {keys[0]} to {keys[-1]}"
+        print(f"{step['label']}: {what}")
+        print(f"   pages: {r['same_pages']} of {r['pages']} the same"
+              f"{'' if r['kept'] else ' (kept pages DIFFERENT)'}; root {r['meta'].root}"
+              f" at level {r['meta'].level}")
+        print(f"   WAL: {r['records']} B-tree records, PostgreSQL wrote"
+              f" {step['wal']['records']}{', the same' if r['same_wal'] else ', DIFFERENT'};"
+              " other than INSERT_LEAF:")
+        others = r["not_insert_leaf"]
+        shown = others if len(others) <= 8 else others[:4] + ["..."] + others[-3:]
+        for line in shown:
+            print(f"      {line}")
+        if len(others) > 8:
+            print(f"      ({len(others)} in all)")
+        for d in r["splits"] if len(r["splits"]) <= 2 else []:
+            x, ch = d["explain"], d["explain"]["chosen"]
+            target = (f"left {round(x['fillfactormult'] * 100)} percent full" if x["usemult"]
+                      else "equal free space")
+            print(f"   split of block {d['blkno']}: target {target}; {x['candidates']} legal split"
+                  f" points, {x['interval']} within the interval")
+            print(f"      chosen: before item {ch.firstrightoff}, new item"
+                  f" {'left' if ch.newitemonleft else 'right'}; estimated free {ch.leftfree} left,"
+                  f" {ch.rightfree} right; distance {ch.curdelta}")
+        print(f"   {mark}")
+
+    print("tinypg makes each insert of the session on its own copy of t_id; records as"
+          " 'TYPE numbers @blocks'")
+    return 0 if replay_btree_inserts(fixture, show) else 1
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="python3 -m tinypg")
     sub = p.add_subparsers(required=True)
@@ -3283,6 +3396,9 @@ def main(argv=None):
     s = sub.add_parser("freeze", help="lesson 16: the recorded freezing, and the xid jump")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_freeze)
+    s = sub.add_parser("btinsert", help="lesson 18: inserts and page splits made again")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_btinsert)
     s = sub.add_parser("btree", help="lesson 17: CREATE INDEX rebuilt, and searches")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_btree)

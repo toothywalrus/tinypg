@@ -33,6 +33,7 @@ The code as it stands at the end of lesson N is the tag `lesson-NN`:
 | `lesson-15` | The visibility map | the `_vm` fork's page layout (two bits per heap page, four heap pages to a byte), setting and clearing bits as the WAL records of prunes and deletes say, byte for byte against the server's map page; `VACUUM`'s page skipping (`SKIP_PAGES_THRESHOLD`, the last page, aggressive vacuums and all-frozen pages); an index-only scan's heap fetches |
 | `lesson-16` | Freezing and transaction ID wraparound | xids on the 2^32 circle (`age()`, `SetTransactionIdLimit()`'s limits), `VACUUM`'s freeze cutoffs, freeze plans for each tuple and the page-level decision (required before `FreezeLimit`, opportunistic when a full page image is written anyway), freezing a lock-only multixact out of `xmax`, all byte for byte against the server's pages; what a snapshot sees after `pg_resetwal` moves the next xid by 2^31 |
 | `lesson-17` | B-tree pages and the Lehman–Yao tree | B-tree index pages: index and pivot tuples, the special space and the metapage, `CREATE INDEX`'s bottom-up build with suffix-truncated high keys, byte for byte against the server's pages; `_bt_search()` with `_bt_binsrch()`, `_bt_compare()`'s minus infinity, and `_bt_moveright()` along right links |
+| `lesson-18` | B-tree insertion and page splits | Inserting one tuple at a time: the first root, `_bt_findsplitloc()`'s choice of split point (with PostgreSQL's own `pg_qsort()`), `_bt_split()`'s two halves, the parent's new downlink and new roots; 149,411 inserts replayed to the server's pages and B-tree WAL records |
 
 ```sh
 git checkout lesson-01
@@ -82,6 +83,7 @@ python3 -m tinypg vacuum tests/fixtures/pg19_vacuum.json
 python3 -m tinypg vm tests/fixtures/pg19_vm.json
 python3 -m tinypg freeze tests/fixtures/pg19_freezing.json
 python3 -m tinypg btree tests/fixtures/pg19_btree_pages.json
+python3 -m tinypg btinsert tests/fixtures/pg19_btree_inserts.json
 ```
 
 `inspect` reads any heap file whose column types tinypg knows (`bool`,
@@ -132,13 +134,15 @@ write them, so `compare` checks LZ4 tables by reading the server's pages.
 - `tinypg/btree.py`: B-tree index pages, building and searching
   (`nbtree.h`, `itup.h`, `nbtpage.c`, `nbtsort.c`, `nbtutils.c`,
   `nbtsearch.c`)
+- `tinypg/btinsert.py`: B-tree inserts and page splits (`nbtinsert.c`,
+  `nbtsplitloc.c`, `sort_template.h`)
 - `tinypg/toast.py`: TOAST (`heaptoast.c`, `toast_helper.c`,
   `toast_internals.c`, `toast_compression.c`, `detoast.c`)
 - `tinypg/cli.py`: `inspect`, `fsm`, `trace`, `compare`, `trace-layout`,
   `trace-toast`, `trace-fsm`, `trace-buffers`, `waldump`, `trace-wal`, `checksums`, `trace-checkpoint`,
   `recover`, `trace-recovery`, `clog`, `trace-xact`, `versions`, `trace-versions`,
   `snapshots`, `trace-snapshots`, `visibility`, `pruning`, `vacuum`, `vm`, `freeze`,
-  `btree`
+  `btree`, `btinsert`
 - `tools/record_pg19.py`: records lesson 1's fixture (and the lesson's
   outputs) from a running PostgreSQL 19 server with `pageinspect`
 - `tools/record_tuple_layout.py`: the same for lesson 2
@@ -178,4 +182,7 @@ write them, so `compare` checks LZ4 tables by reading the server's pages.
 - `tools/record_btree_pages.py`: the same for lesson 17, on a cluster of
   its own; it saves the index's pages after `CREATE INDEX` and after an
   insert that splits a leaf
+- `tools/record_btree_inserts.py`: the same for lesson 18; it saves, for
+  each insert statement, the rows' heap TIDs, the index's pages (most as
+  hashes) and the B-tree WAL records `pg_waldump` lists
 - `tools/pgrec.py`: what the recorders share
