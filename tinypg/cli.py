@@ -30,6 +30,7 @@ visibility    lesson 12: the recorded reads, tuple by tuple
 pruning       lesson 13: heap_page_prune_opt() on the recorded reads
 vacuum        lesson 14: the recorded VACUUMs, phase by phase
 vm            lesson 15: the visibility map through the recorded steps
+freeze        lesson 16: the recorded freezing, and the xid jump
 """
 
 import argparse
@@ -2828,6 +2829,162 @@ def cmd_vm(args):
     return 0 if ok else 1
 
 
+def lsn_of(text):
+    hi, lo = text.split("/")
+    return int(hi, 16) << 32 | int(lo, 16)
+
+
+def replay_freeze(fixture, on_event=None):
+    """Lesson 16's fixture replayed. At each VACUUM, tinypg's first pass
+    with freezing (freeze.lazy_scan_prune()) runs on the page PostgreSQL
+    had just before it. Its inputs are what the recorder saved then: the
+    table's relfrozenxid and relminmxid, the next xid (OldestXmin too, no
+    transaction running), the last checkpoint's redo LSN, the commit log's
+    answers and the multixact's members; the next multixact is one past
+    the newest the fixture names. Its page must be PostgreSQL's after the
+    VACUUM, byte for byte but for pd_lsn and the checksum; its report
+    lines (removable cutoff, new relfrozenxid and relminmxid, frozen,
+    visibility map) must be in VACUUM (VERBOSE)'s; its freezing must show
+    in the WAL as freeze plans in the PRUNE_VACUUM_SCAN record, and its
+    hint-bit full page image as an FPI_FOR_HINT record.
+
+    Then the jump: SetTransactionIdLimit() on the oldest xid pg_resetwal
+    set must give the wrap limit the server logged, and a snapshot with
+    the new next xid must see exactly the rows the server returned, and
+    age() of relfrozenxid must be the server's. on_event(ev, result, same)
+    for each VACUUM and once for the jump (ev None)."""
+    from .clog import COMMITTED
+    from .freeze import (lazy_scan_prune, new_relfrozenxid, new_relminmxid,
+                         set_transaction_id_limit, vacuum_get_cutoffs, visible_after, xid_age)
+    from .page import PD_ALL_VISIBLE
+    from .snapshot import xid_precedes
+    from .vacuum import VacuumVis
+    from .visibility import Reader
+
+    class NoneRunning:
+        def in_progress(self, xid):
+            return False
+
+    statuses = {int(k): v for k, v in fixture["statuses"].items()}
+    reader = Reader(None, lambda x: False,
+                    lambda xid: COMMITTED if statuses[xid] == "committed" else None)
+    ok = True
+    for ev in fixture["vacuums"]:
+        multis = ev.get("multis", {})
+        next_mxid = max((int(m) for m in multis), default=0) + 1
+        next_xid = ev["next_xid"]
+        cutoffs, aggressive = vacuum_get_cutoffs(
+            ev["relfrozenxid"], ev["relminmxid"], next_xid, next_xid, next_mxid, next_mxid,
+            freeze="FREEZE" in ev["sql"])
+        page = Page(bytearray.fromhex(ev["before"]))
+        was_all_visible = bool(page.header().flags & PD_ALL_VISIBLE)
+        trackers = [cutoffs.oldest_xmin, cutoffs.oldest_mxact]
+        r = lazy_scan_prune(page, reader, VacuumVis(NoneRunning(), cutoffs.oldest_xmin),
+                            cutoffs, trackers, multis, lsn_of(ev["redo_lsn"]))
+        lines = [f"removable cutoff: {cutoffs.oldest_xmin},"]
+        frozenxid, moved = new_relfrozenxid(ev["relfrozenxid"], trackers[0], next_xid)
+        if moved:
+            diff = (frozenxid - ev["relfrozenxid"]) & 0xFFFFFFFF
+            lines.append(f"new relfrozenxid: {frozenxid}, which is {diff} XIDs ahead")
+        minmxid, moved = new_relminmxid(ev["relminmxid"], trackers[1], next_mxid)
+        if moved:
+            diff = (minmxid - ev["relminmxid"]) & 0xFFFFFFFF
+            lines.append(f"new relminmxid: {minmxid}, which is {diff} MXIDs ahead")
+        lines.append(f"frozen: {int(r.do_freeze)} pages from table"
+                     f" ({100.0 * r.do_freeze:.2f}% of total) had {len(r.plans)} tuples frozen")
+        now_visible = bool(page.header().flags & PD_ALL_VISIBLE)
+        new_visible = now_visible and not was_all_visible
+        lines.append(f"visibility map: {int(new_visible)} pages set all-visible,"
+                     f" {int(r.set_all_frozen)} pages set all-frozen"
+                     f" ({int(r.set_all_frozen and was_all_visible)} were all-visible)")
+        verbose = ev["verbose"].splitlines()
+        same = all(any(l.startswith(mine) for l in verbose) for mine in lines)
+        same &= aggressive == ev["aggressive"] == any("aggressively" in l for l in verbose)
+        same &= masked(page.data) == masked(bytes.fromhex(ev["after"]))
+        same &= [list(v) for v in ev["vm"]] == [["t" if now_visible else "f",
+                                                "t" if r.set_all_frozen else "f"]]
+        result = {"cutoffs": cutoffs, "aggressive": aggressive, "freeze": r, "lines": lines,
+                  "page": page}
+        rows = [w for w in ev["wal"] if w[1] == ev["table"]]
+        result["wal"] = rows
+        scan = [w for w in rows if w[3] == "PRUNE_VACUUM_SCAN"]
+        groups = {}
+        for p in r.plans:
+            groups.setdefault((p.xmax, p.infomask, p.infomask2), []).append(p.offset)
+        mine = ", ".join(f"{{ xmax: {x}, infomask: {m}, infomask2: {m2}, ntuples: {len(o)},"
+                         f" offsets: [{', '.join(map(str, o))}] }}"
+                         for (x, m, m2), o in sorted(groups.items()))
+        result["plans"] = mine
+        same &= len(scan) == 1
+        same &= (scan[0][5].partition("plans: [")[2][:-1] if scan else None) == \
+            (mine if r.do_freeze else "")
+        horizon = r.plan.newest_live_xid if r.plan.do_set_vm else 0
+        if r.do_freeze and xid_precedes(horizon, r.pagefrz.conflict_xid):
+            horizon = r.pagefrz.conflict_xid
+        result["horizon"] = horizon
+        same &= f"snapshotConflictHorizon: {horizon}," in scan[0][5]
+        same &= any(w[3] == "FPI_FOR_HINT" for w in rows) == r.did_tuple_hint_fpi
+        ok &= same
+        if on_event:
+            on_event(ev, result, same)
+    jump = fixture["jump"]
+    limits = set_transaction_id_limit(jump["oldest_xid"])
+    rows = [(int(lp), int(x), int(m)) for lp, x, m in jump["after"]["rows"]]
+    seen = [lp for lp, x, m in rows if visible_after(x, m, jump["next_xid"])]
+    relfrozenxid, age = (int(v) for v in jump["after"]["relfrozenxid"][0])
+    result = {"limits": limits, "rows": rows, "visible": seen,
+              "age": xid_age(relfrozenxid, jump["next_xid"]), "relfrozenxid": relfrozenxid}
+    same = [f"DEBUG:  transaction ID wrap limit is {limits.wrap}, limited by database with OID 0"] \
+        == jump["after"]["wrap_log"]
+    same &= seen == [int(i) for i, in jump["after"]["visible"]]
+    same &= result["age"] == age
+    ok &= same
+    if on_event:
+        on_event(None, result, same)
+    return ok
+
+
+def cmd_freeze(args):
+    """Lesson 16: the recorded VACUUMs' freezing, and the xid jump."""
+    from .freeze import set_transaction_id_limit
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+
+    def show(ev, r, same):
+        if ev is None:
+            j = fixture["jump"]
+            print(f"after pg_resetwal: next xid {j['next_xid']}, oldest xid {j['oldest_xid']}")
+            before = int(j["before"]["control"][0][1])
+            for name, oldest in (("before", before), ("after", j["oldest_xid"])):
+                lim = set_transaction_id_limit(oldest)
+                print(f"   limits {name} (oldest xid {oldest}): vacuum {lim.vac},"
+                      f" warn {lim.warn}, stop {lim.stop}, wrap {lim.wrap}")
+            for lp, xmin, mask in r["rows"]:
+                frozen = "frozen" if mask & 0x0300 == 0x0300 else "not frozen"
+                print(f"   lp {lp}: xmin {xmin}, {frozen}:"
+                      f" {'visible' if lp in r['visible'] else 'not visible'}")
+            print(f"   age({r['relfrozenxid']}) = {r['age']}")
+            print("   " + ("(same)" if same else "(DIFFERENT)"))
+            return
+        c, fr = r["cutoffs"], r["freeze"]
+        print(ev["sql"])
+        print(f"   OldestXmin {c.oldest_xmin}, FreezeLimit {c.freeze_limit},"
+              f" OldestMxact {c.oldest_mxact}, MultiXactCutoff {c.multixact_cutoff},"
+              f" aggressive {'yes' if r['aggressive'] else 'no'}")
+        print(f"   freeze plans: [{r['plans']}], horizon {r['horizon']}" if fr.do_freeze else
+              f"   freeze plans discarded, horizon {r['horizon']}")
+        print(f"   must freeze: {'yes' if fr.pagefrz.freeze_required else 'no'};"
+              f" hint bits cost a full page image: {'yes' if fr.did_tuple_hint_fpi else 'no'};"
+              f" all-frozen after: {'yes' if fr.set_all_frozen else 'no'}")
+        for line in r["lines"]:
+            print("   " + line)
+        print("   " + ("(same)" if same else "(DIFFERENT)"))
+
+    print("each VACUUM's first pass with freezing, from PostgreSQL's page before it; (same) where"
+          " the page after (but pd_lsn and pd_checksum), the report lines and the WAL agree")
+    return 0 if replay_freeze(fixture, show) else 1
+
+
 def cmd_trace_snapshots(args):
     """Lesson 11's figure: the sessions of the recording up to the end of
     S's transaction (outputs 01 to 06), replayed by tinypg. Each frame is
@@ -3025,6 +3182,9 @@ def main(argv=None):
     s = sub.add_parser("vm", help="lesson 15: the visibility map through the recorded steps")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_vm)
+    s = sub.add_parser("freeze", help="lesson 16: the recorded freezing, and the xid jump")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_freeze)
     s = sub.add_parser("trace-wal", help="lesson 6's WAL steps, as JSON")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_trace_wal)
