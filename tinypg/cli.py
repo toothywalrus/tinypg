@@ -31,6 +31,7 @@ pruning       lesson 13: heap_page_prune_opt() on the recorded reads
 vacuum        lesson 14: the recorded VACUUMs, phase by phase
 vm            lesson 15: the visibility map through the recorded steps
 freeze        lesson 16: the recorded freezing, and the xid jump
+btree         lesson 17: CREATE INDEX rebuilt by tinypg, and searches on its pages
 """
 
 import argparse
@@ -3099,6 +3100,103 @@ def cmd_trace_snapshots(args):
     print(json.dumps({"frames": frames}))
     return 0
 
+def replay_btree_pages(fixture, on_event=None):
+    """Lesson 17's fixture replayed. tinypg builds t_id from t's rows as
+    CREATE INDEX does; every page must be PostgreSQL's, byte for byte but
+    for pd_lsn and pd_checksum. Then searches: every key on the built
+    pages, and every key on the pages after the insert, must lead to the
+    leaf item that holds the row's TID. Last, searches that read the root
+    as it was before the insert and the other pages as they are after it:
+    every key must still be found, some by moving right. on_event(what,
+    result, same) for each built page ("page"), each set of searches
+    ("searches") and the stale-root search shown in the lesson ("stale")."""
+    from .btree import build, get_meta, opaque, items, search, describe, heap_tid, is_leaf, \
+        is_rightmost, P_HIKEY, first_data_key
+    ok = True
+    rows = [(k, (b, o)) for k, b, o in fixture["heap"]]
+    order = []
+    mine = build(rows, on_page=lambda blkno, level: order.append(blkno))
+    theirs = {int(b): Page(bytes.fromhex(h)) for b, h in fixture["build"].items()}
+    for blkno in sorted(theirs):
+        page = mine.get(blkno)
+        same = page is not None and masked(page.data) == masked(theirs[blkno].data)
+        ok &= same
+        if on_event:
+            on_event("page", {"blkno": blkno, "page": page, "order": order}, same)
+    after = {int(b): Page(bytes.fromhex(h)) for b, h in fixture["after"].items()}
+    added = [(k, (b, o)) for k, b, o in fixture["inserted"]]
+
+    def found(read, key, tid):
+        blkno, offnum, _ = search(read, key)
+        page = read(blkno)
+        return offnum <= page.max_offset() and heap_tid(page.get_item(offnum)) == tid
+
+    for name, pages, keys in (("built", theirs, rows), ("after", after, rows + added)):
+        hits = sum(found(pages.__getitem__, k, tid) for k, tid in keys)
+        same = hits == len(keys)
+        ok &= same
+        if on_event:
+            on_event("searches", {"pages": name, "keys": len(keys), "found": hits}, same)
+    root = get_meta(theirs[0]).root
+    stale = lambda blkno: theirs[blkno] if blkno == root else after[blkno]  # noqa: E731
+    moved, hits = [], 0
+    for k, tid in rows + added:
+        steps = []
+        blkno, offnum, _ = search(stale, k, steps=steps)
+        page = stale(blkno)
+        hits += offnum <= page.max_offset() and heap_tid(page.get_item(offnum)) == tid
+        if any(s.action == "moveright" for s in steps):
+            moved.append(k)
+    same = hits == len(rows) + len(added)
+    ok &= same
+    if on_event:
+        on_event("stale", {"root": root, "keys": len(rows) + len(added), "found": hits,
+                           "moved": moved}, same)
+    return ok
+
+
+def cmd_btree(args):
+    """Lesson 17: CREATE INDEX rebuilt by tinypg, and searches on the
+    recorded pages."""
+    from .btree import get_meta, opaque, is_leaf, is_rightmost, P_HIKEY, key_of, \
+        first_data_key, BTP_META
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+
+    def show(what, r, same):
+        mark = "(same)" if same else "(DIFFERENT)"
+        if what == "page":
+            page = r["page"]
+            if page is None:
+                print(f"block {r['blkno']}: tinypg has none (DIFFERENT)")
+                return
+            o = opaque(page)
+            if o.flags & BTP_META:
+                m = get_meta(page)
+                print(f"block {r['blkno']}: metapage, root {m.root} at level {m.level} {mark}")
+                return
+            n = page.max_offset() - first_data_key(o) + 1
+            hikey = "none" if is_rightmost(o) else key_of(page.get_item(P_HIKEY))
+            kind = "leaf" if is_leaf(o) else "internal"
+            print(f"block {r['blkno']}: level {o.level} {kind}, {n} data items, high key"
+                  f" {hikey}, prev {o.prev}, next {o.next} {mark}")
+            if r["blkno"] == max(int(b) for b in fixture["build"]):
+                print("   written in the order " + ", ".join(map(str, r["order"])) + ", then 0")
+        elif what == "searches":
+            print(f"searches on the pages {'CREATE INDEX wrote' if r['pages'] == 'built' else 'after the insert'}:"
+                  f" {r['found']} of {r['keys']} keys lead to their row's TID {mark}")
+        else:
+            print(f"searches reading root block {r['root']} as it was before the insert and the"
+                  f" other blocks as they are after it: {r['found']} of {r['keys']} keys found,"
+                  f" {len(r['moved'])} of them by moving right {mark}")
+            if r["moved"]:
+                print(f"   moved right: keys {r['moved'][0]} to {r['moved'][-1]}")
+
+    print("tinypg builds t_id from t's rows; (same) where its page is PostgreSQL's, byte for byte"
+          " but pd_lsn and pd_checksum")
+    return 0 if replay_btree_pages(fixture, show) else 1
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="python3 -m tinypg")
     sub = p.add_subparsers(required=True)
@@ -3185,6 +3283,9 @@ def main(argv=None):
     s = sub.add_parser("freeze", help="lesson 16: the recorded freezing, and the xid jump")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_freeze)
+    s = sub.add_parser("btree", help="lesson 17: CREATE INDEX rebuilt, and searches")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_btree)
     s = sub.add_parser("trace-wal", help="lesson 6's WAL steps, as JSON")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_trace_wal)

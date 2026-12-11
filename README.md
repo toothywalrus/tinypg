@@ -32,6 +32,7 @@ The code as it stands at the end of lesson N is the tag `lesson-NN`:
 | `lesson-14` | VACUUM: removing dead tuples | `heap_vacuum_rel()`'s three phases on one page: the first heap pass pruning with VACUUM's OldestXmin and collecting LP_DEAD line pointers, the index pass deleting the entries that point at them, the second heap pass marking them LP_UNUSED and `PageTruncateLinePointerArray()`; dead line pointers made unused at once on a table without indexes; tuples dead but not yet removable; the all-visible decision; bypassing the index pass below 2% of pages |
 | `lesson-15` | The visibility map | the `_vm` fork's page layout (two bits per heap page, four heap pages to a byte), setting and clearing bits as the WAL records of prunes and deletes say, byte for byte against the server's map page; `VACUUM`'s page skipping (`SKIP_PAGES_THRESHOLD`, the last page, aggressive vacuums and all-frozen pages); an index-only scan's heap fetches |
 | `lesson-16` | Freezing and transaction ID wraparound | xids on the 2^32 circle (`age()`, `SetTransactionIdLimit()`'s limits), `VACUUM`'s freeze cutoffs, freeze plans for each tuple and the page-level decision (required before `FreezeLimit`, opportunistic when a full page image is written anyway), freezing a lock-only multixact out of `xmax`, all byte for byte against the server's pages; what a snapshot sees after `pg_resetwal` moves the next xid by 2^31 |
+| `lesson-17` | B-tree pages and the Lehman–Yao tree | B-tree index pages: index and pivot tuples, the special space and the metapage, `CREATE INDEX`'s bottom-up build with suffix-truncated high keys, byte for byte against the server's pages; `_bt_search()` with `_bt_binsrch()`, `_bt_compare()`'s minus infinity, and `_bt_moveright()` along right links |
 
 ```sh
 git checkout lesson-01
@@ -80,6 +81,7 @@ python3 -m tinypg pruning tests/fixtures/pg19_pruning.json
 python3 -m tinypg vacuum tests/fixtures/pg19_vacuum.json
 python3 -m tinypg vm tests/fixtures/pg19_vm.json
 python3 -m tinypg freeze tests/fixtures/pg19_freezing.json
+python3 -m tinypg btree tests/fixtures/pg19_btree_pages.json
 ```
 
 `inspect` reads any heap file whose column types tinypg knows (`bool`,
@@ -127,12 +129,16 @@ write them, so `compare` checks LZ4 tables by reading the server's pages.
   (`visibilitymap.c`, `vacuumlazy.c`, `nodeIndexonlyscan.c`)
 - `tinypg/freeze.py`: freezing and the xid limits (`heapam.c`,
   `pruneheap.c`, `vacuum.c`, `varsup.c`)
+- `tinypg/btree.py`: B-tree index pages, building and searching
+  (`nbtree.h`, `itup.h`, `nbtpage.c`, `nbtsort.c`, `nbtutils.c`,
+  `nbtsearch.c`)
 - `tinypg/toast.py`: TOAST (`heaptoast.c`, `toast_helper.c`,
   `toast_internals.c`, `toast_compression.c`, `detoast.c`)
 - `tinypg/cli.py`: `inspect`, `fsm`, `trace`, `compare`, `trace-layout`,
   `trace-toast`, `trace-fsm`, `trace-buffers`, `waldump`, `trace-wal`, `checksums`, `trace-checkpoint`,
   `recover`, `trace-recovery`, `clog`, `trace-xact`, `versions`, `trace-versions`,
-  `snapshots`, `trace-snapshots`, `visibility`, `pruning`, `vacuum`, `vm`, `freeze`
+  `snapshots`, `trace-snapshots`, `visibility`, `pruning`, `vacuum`, `vm`, `freeze`,
+  `btree`
 - `tools/record_pg19.py`: records lesson 1's fixture (and the lesson's
   outputs) from a running PostgreSQL 19 server with `pageinspect`
 - `tools/record_tuple_layout.py`: the same for lesson 2
@@ -169,4 +175,7 @@ write them, so `compare` checks LZ4 tables by reading the server's pages.
 - `tools/record_freezing.py`: the same for lesson 16, on a cluster of its
   own, which it ends by moving the next xid with `pg_resetwal`; it saves
   each table's page around every `VACUUM`
+- `tools/record_btree_pages.py`: the same for lesson 17, on a cluster of
+  its own; it saves the index's pages after `CREATE INDEX` and after an
+  insert that splits a leaf
 - `tools/pgrec.py`: what the recorders share
