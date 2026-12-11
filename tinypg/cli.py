@@ -29,6 +29,7 @@ trace-snapshots  lesson 11's sessions and snapshots, as JSON
 visibility    lesson 12: the recorded reads, tuple by tuple
 pruning       lesson 13: heap_page_prune_opt() on the recorded reads
 vacuum        lesson 14: the recorded VACUUMs, phase by phase
+vm            lesson 15: the visibility map through the recorded steps
 """
 
 import argparse
@@ -2738,6 +2739,95 @@ def cmd_vacuum(args):
     return 0 if ok else 1
 
 
+def replay_vm(fixture, on_event=None):
+    """Lesson 15's fixture replayed into tinypg's visibility map: each
+    step's WAL records change the map as replay_records() says, and after
+    each step the map's page 0 must be PostgreSQL's, byte for byte but for
+    pd_lsn and the checksum. Before each VACUUM, scan_blocks() on the map
+    must name as many pages as VACUUM (VERBOSE) says it scanned. For each
+    index-only scan, heap_fetches() over the rows' TIDs must give EXPLAIN's
+    "Heap Fetches"; a fetch from a page that the scan's own WAL shows set
+    all-visible (PRUNE_ON_ACCESS) sets the bit then. on_event(ev, result,
+    same) for each step."""
+    from .vm import VisibilityMap, heap_fetches, replay_records, scan_blocks
+    vm = VisibilityMap()
+    rel_pages = fixture["rel_pages"]
+    tids = [tuple(fixture["tids"][k]) for k in sorted(fixture["tids"], key=int)]
+    ok = True
+    for ev in fixture["events"]:
+        result, same = {}, True
+        if ev["do"] == "vacuum":
+            blocks, skippedallvis = scan_blocks(vm, rel_pages, ev.get("aggressive", False))
+            m = re.search(r"(\d+) scanned", ev["verbose"])
+            result.update(scanned=blocks, skippedallvis=skippedallvis,
+                          pg_scanned=int(m.group(1)))
+            same &= len(blocks) == int(m.group(1))
+        if ev["do"] == "ios":
+            sets = {}
+            for start, fork, blk, rtype, desc in ev["wal"]:
+                f = re.search(r"vm_flags: 0x(\w+)", desc)
+                if fork == "t" and rtype == "PRUNE_ON_ACCESS" and f:
+                    sets[int(blk)] = int(f.group(1), 16)
+            n = heap_fetches(tids, vm, lambda b: sets.get(b) and vm.set(b, sets[b]))
+            result.update(heap_fetches=n)
+            same &= n == ev["heap_fetches"]
+        result["applied"] = replay_records(vm, ev["wal"])
+        if "vm" in ev:
+            mine = masked(vm.pages[0].data) if vm.pages else None
+            same &= mine == masked(bytes.fromhex(ev["vm"]))
+            result["vm"] = Page(bytes(vm.pages[0].data)) if vm.pages else None
+        result["count"] = vm.count()
+        ok &= same
+        if on_event:
+            on_event(ev, result, same)
+    return ok
+
+
+def cmd_vm(args):
+    """Lesson 15: the recorded steps replayed into tinypg's visibility map."""
+    from .vm import SIZE_OF_PAGE_HEADER
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+    rel_pages = fixture["rel_pages"]
+
+    def ranges(blocks):
+        out, start = [], None
+        for i, b in enumerate(blocks):
+            if start is None:
+                start = b
+            if i + 1 == len(blocks) or blocks[i + 1] != b + 1:
+                out.append(str(start) if start == b else f"{start}-{b}")
+                start = None
+        return ", ".join(out)
+
+    def show(ev, r, same):
+        if ev["do"] == "none":
+            return
+        print(f"{ev['s']}  {ev['sql'].splitlines()[-1] if ev['do'] == 'ios' else ev['sql'].splitlines()[0]}")
+        if "heap_fetches" in r:
+            print(f"   heap fetches: {r['heap_fetches']} (EXPLAIN: {ev['heap_fetches']})")
+        if "scanned" in r:
+            print(f"   pages to scan: {ranges(r['scanned'])}: {len(r['scanned'])} of {rel_pages}"
+                  f" (VERBOSE: {r['pg_scanned']} scanned)")
+        kinds = {}
+        for rtype, blk, what, flags in r["applied"]:
+            kinds.setdefault((rtype, what, flags), []).append(blk)
+        for (rtype, what, flags), blks in kinds.items():
+            print(f"   {rtype}: {what} 0x{flags:02x} on {ranges(sorted(blks))}")
+        if r.get("vm") is not None:
+            data = r["vm"].data
+            used = (rel_pages + 3) // 4
+            first = data[SIZE_OF_PAGE_HEADER:SIZE_OF_PAGE_HEADER + used]
+            print(f"   map bytes 0-{used - 1}: {first.hex()}; all-visible {r['count'][0]},"
+                  f" all-frozen {r['count'][1]}")
+        print("   " + ("(same)" if same else "(DIFFERENT)"))
+
+    print("each step: the map changes its WAL records make; (same) where the map's page 0"
+          " (but pd_lsn and pd_checksum), the pages VACUUM scans and the heap fetches agree")
+    ok = replay_vm(fixture, show)
+    return 0 if ok else 1
+
+
 def cmd_trace_snapshots(args):
     """Lesson 11's figure: the sessions of the recording up to the end of
     S's transaction (outputs 01 to 06), replayed by tinypg. Each frame is
@@ -2932,6 +3022,9 @@ def main(argv=None):
     s = sub.add_parser("vacuum", help="lesson 14: the recorded VACUUMs, replayed")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_vacuum)
+    s = sub.add_parser("vm", help="lesson 15: the visibility map through the recorded steps")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_vm)
     s = sub.add_parser("trace-wal", help="lesson 6's WAL steps, as JSON")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_trace_wal)

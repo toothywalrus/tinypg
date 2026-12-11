@@ -30,6 +30,7 @@ The code as it stands at the end of lesson N is the tag `lesson-NN`:
 | `lesson-12` | Visibility rules and hint bits | `HeapTupleSatisfiesMVCC()` branch by branch (inserter, deleter, the transaction's own changes by command id), hint bits and when a reader may set them (the snapshot, the commit log's per-group LSN for asynchronous commits), a sequential scan's page-at-a-time check that marks the buffer dirty once, and the full-page image a hint can cost after a checkpoint |
 | `lesson-13` | HOT updates and page pruning | `heap_page_prune_opt()` on a read: `pd_prune_xid`, the backend's own horizon (`GlobalVisTestIsRemovableXid()`, recomputed only when its snapshot's xmin moved), the 10% free-space trigger; `HeapTupleSatisfiesVacuumHorizon()`; HOT chains walked from their roots into redirects, LP_DEAD and LP_UNUSED line pointers; `PageRepairFragmentation()` byte for byte; `heap_hot_search_buffer()` |
 | `lesson-14` | VACUUM: removing dead tuples | `heap_vacuum_rel()`'s three phases on one page: the first heap pass pruning with VACUUM's OldestXmin and collecting LP_DEAD line pointers, the index pass deleting the entries that point at them, the second heap pass marking them LP_UNUSED and `PageTruncateLinePointerArray()`; dead line pointers made unused at once on a table without indexes; tuples dead but not yet removable; the all-visible decision; bypassing the index pass below 2% of pages |
+| `lesson-15` | The visibility map | the `_vm` fork's page layout (two bits per heap page, four heap pages to a byte), setting and clearing bits as the WAL records of prunes and deletes say, byte for byte against the server's map page; `VACUUM`'s page skipping (`SKIP_PAGES_THRESHOLD`, the last page, aggressive vacuums and all-frozen pages); an index-only scan's heap fetches |
 
 ```sh
 git checkout lesson-01
@@ -76,6 +77,7 @@ python3 -m tinypg trace-snapshots tests/fixtures/pg19_snapshots.json
 python3 -m tinypg visibility tests/fixtures/pg19_visibility.json
 python3 -m tinypg pruning tests/fixtures/pg19_pruning.json
 python3 -m tinypg vacuum tests/fixtures/pg19_vacuum.json
+python3 -m tinypg vm tests/fixtures/pg19_vm.json
 ```
 
 `inspect` reads any heap file whose column types tinypg knows (`bool`,
@@ -119,12 +121,14 @@ write them, so `compare` checks LZ4 tables by reading the server's pages.
   horizon (`pruneheap.c`, `bufpage.c`, `procarray.c`)
 - `tinypg/vacuum.py`: VACUUM's heap passes and index pass, on a list of
   pages and an index given as its entries (`vacuumlazy.c`, `vacuum.c`)
+- `tinypg/vm.py`: the visibility map, and which pages `VACUUM` skips
+  (`visibilitymap.c`, `vacuumlazy.c`, `nodeIndexonlyscan.c`)
 - `tinypg/toast.py`: TOAST (`heaptoast.c`, `toast_helper.c`,
   `toast_internals.c`, `toast_compression.c`, `detoast.c`)
 - `tinypg/cli.py`: `inspect`, `fsm`, `trace`, `compare`, `trace-layout`,
   `trace-toast`, `trace-fsm`, `trace-buffers`, `waldump`, `trace-wal`, `checksums`, `trace-checkpoint`,
   `recover`, `trace-recovery`, `clog`, `trace-xact`, `versions`, `trace-versions`,
-  `snapshots`, `trace-snapshots`, `visibility`, `pruning`, `vacuum`
+  `snapshots`, `trace-snapshots`, `visibility`, `pruning`, `vacuum`, `vm`
 - `tools/record_pg19.py`: records lesson 1's fixture (and the lesson's
   outputs) from a running PostgreSQL 19 server with `pageinspect`
 - `tools/record_tuple_layout.py`: the same for lesson 2
@@ -155,4 +159,7 @@ write them, so `compare` checks LZ4 tables by reading the server's pages.
 - `tools/record_vacuum.py`: the same for lesson 14, on a cluster of its
   own; it saves the page, the index's entries and the WAL around every
   VACUUM
+- `tools/record_vm.py`: the same for lesson 15, on a cluster of its own;
+  it saves the map's first page and the WAL records on the table and its
+  map after every step
 - `tools/pgrec.py`: what the recorders share
