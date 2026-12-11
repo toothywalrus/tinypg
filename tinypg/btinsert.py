@@ -22,24 +22,28 @@ Here:
     PostgreSQL's own quicksort (pg_qsort()), since the order it leaves
     equal candidates in decides between them.
 
+Before a leaf splits, doinsert() tries bottom-up deletion and
+deduplication (btdedup.py, lesson 19), and a new tuple whose heap TID
+falls inside a posting list splits the posting list (INSERT_POST).
+
 Not here: unique indexes (_bt_check_unique()), the rightmost-leaf
 fastpath of _bt_search_insert() (which saves the descent but writes the
-same pages), deleting and deduplicating to avoid a split (lesson 19 has
-deduplication; here doinsert() raises when a full page has equal keys,
-the case where PostgreSQL's deduplication would change the page), the
-many-duplicates and single-value split strategies for pages of equal
+same pages), splitting a page that holds posting lists (split() raises),
+the many-duplicates and single-value split strategies for pages of equal
 keys (find_split_loc() raises), incomplete splits left by a crash,
 concurrent inserts, and WAL.
 """
 
 from typing import NamedTuple
 
+from .btdedup import delete_or_dedup_one_page, swap_posting
 from .btree import (BTP_HAS_GARBAGE, BTP_INCOMPLETE_SPLIT, BTP_LEAF, BTP_ROOT, BTP_SPLIT_END,
                     BTREE_DEFAULT_FILLFACTOR, BTREE_METAPAGE, BTREE_NONLEAF_FILLFACTOR,
                     NKEYATTS, P_FIRSTKEY, P_HIKEY, P_NONE, SIZE_OF_BT_OPAQUE, SIZE_OF_ITUP,
-                    SIZE_OF_TID, add_item, downlink, first_data_key, form_tuple, get_meta, is_leaf,
-                    is_rightmost, key_of, keep_natts, minus_infinity, opaque, pageinit,
-                    search, set_downlink, set_meta, set_opaque, truncate, tuple_size, with_tid)
+                    SIZE_OF_TID, add_item, binsrch, binsrch_posting, compare, downlink,
+                    first_data_key, form_tuple, get_meta, is_leaf, is_posting, is_rightmost,
+                    key_of, keep_natts, minus_infinity, opaque, pageinit, search, set_downlink,
+                    set_meta, set_opaque, truncate, tuple_size, with_tid)
 from .page import BLCKSZ, SIZE_OF_ITEM_ID, SIZE_OF_PAGE_HEADER, Page, maxalign
 
 
@@ -71,10 +75,14 @@ class Index:
         return blkno, page
 
 
-def doinsert(index, key, heap_tid):
+def doinsert(index, key, heap_tid, index_unchanged=False, dead=None):
     """_bt_doinsert() for an index that is not unique: the insertion scan
     key is the new tuple's key and heap TID, so the search finds the one
-    place the tuple can go."""
+    place the tuple can go. If the leaf has no room, _bt_findinsertloc()
+    tries deletion and deduplication first; index_unchanged is the
+    executor's hint that the row comes from an UPDATE that did not change
+    this index's key, and dead(tid) says whether a heap TID's row version
+    is dead to every snapshot (for bottom-up deletion)."""
     itup = form_tuple(key, heap_tid)
     itemsz = maxalign(tuple_size(itup))
     if index.meta().root == P_NONE:
@@ -82,8 +90,25 @@ def doinsert(index, key, heap_tid):
     blkno, offnum, stack = search(index.read, key, heap_tid)
     page = index.read(blkno)
     if page.free_space() < itemsz:
-        delete_or_dedup_one_page(page)
-    insert_on_page(index, blkno, None, stack, itup, itemsz, offnum)
+        delete_or_dedup_one_page(
+            page, itup, itemsz, index_unchanged, dead,
+            on_delete=lambda deleted, updated, explain: index.on_event(
+                "delete", blkno=blkno, deleted=deleted, updated=updated, explain=explain),
+            on_dedup=lambda nintervals: index.on_event("dedup", blkno=blkno,
+                                                       nintervals=nintervals))
+    offnum, postingoff = binsrch_insert(page, key, heap_tid)
+    insert_on_page(index, blkno, None, stack, itup, itemsz, offnum, postingoff=postingoff)
+
+
+def binsrch_insert(page, key, heap_tid):
+    """_bt_binsrch_insert() without cached bounds: the first item at or
+    after the new tuple's place, and, if that item is a posting list whose
+    TID range holds the new tuple's TID, where in the list it goes
+    (postingoff, else 0)."""
+    offnum = binsrch(page, key, heap_tid)
+    if offnum <= page.max_offset() and compare(page, offnum, key, heap_tid) == 0:
+        return offnum, binsrch_posting(page.get_item(offnum), heap_tid)
+    return offnum, 0
 
 
 def make_root(index):
@@ -96,31 +121,29 @@ def make_root(index):
     index.on_event("newroot", blkno=blkno, level=0, lblkno=None)
 
 
-def delete_or_dedup_one_page(page):
-    """_bt_delete_or_dedup_one_page(), for the inserts tinypg makes: no
-    item is LP_DEAD (tinypg never marks them), the insert is no UPDATE
-    that left the key unchanged (no bottom-up deletion), so what is left
-    is the deduplication pass, which changes nothing unless two data items
-    have the same key (_bt_dedup_pass() returns when nintervals is 0).
-    That case is lesson 19's."""
-    o = opaque(page)
-    keys = [key_of(page.get_item(n)) for n in range(first_data_key(o), page.max_offset() + 1)]
-    if any(a == b for a, b in zip(keys, keys[1:])):
-        raise NotImplementedError("a full page with equal keys would be deduplicated (lesson 19)")
-
-
-def insert_on_page(index, blkno, cblkno, stack, itup, itemsz, newitemoff, split_only_page=False):
+def insert_on_page(index, blkno, cblkno, stack, itup, itemsz, newitemoff, split_only_page=False,
+                   postingoff=0):
     """_bt_insertonpg(): add itup at newitemoff if it fits; otherwise split
     the page and insert a downlink to the new right page into the parent.
     cblkno is the child whose split this insert finishes (None on a leaf);
     its BTP_INCOMPLETE_SPLIT flag is cleared. stack is the path from the
-    root, the page's parent last."""
+    root, the page's parent last. A postingoff splits the posting list at
+    newitemoff (swap_posting()), and itup goes after it."""
     page = index.read(blkno)
     o = opaque(page)
     isleaf = is_leaf(o)
     isroot = bool(o.flags & BTP_ROOT)
     isonly = o.prev == P_NONE and o.next == P_NONE
+    nposting = None
+    if postingoff:
+        oposting = page.get_item(newitemoff)
+        if not is_posting(oposting):
+            raise RuntimeError("table tid from new index tuple overlaps with invalid duplicate")
+        itup, nposting = swap_posting(itup, oposting, postingoff)
+        newitemoff += 1
     if page.free_space() < itemsz:
+        if nposting is not None:
+            raise NotImplementedError("a posting list split together with a page split")
         rblkno = split(index, blkno, cblkno, newitemoff, itemsz, itup)
         insert_parent(index, blkno, rblkno, stack, isroot, isonly)
         return
@@ -128,12 +151,16 @@ def insert_on_page(index, blkno, cblkno, stack, itup, itemsz, newitemoff, split_
         # The page was alone on its level, but not the root: only a fast
         # root below the true root, after page deletion, makes that.
         raise NotImplementedError("fast root below the true root")
+    if nposting is not None:
+        lp = page.item_id(newitemoff - 1)
+        page.data[lp.off:lp.off + len(nposting)] = nposting
     if not add_item(page, itup[:tuple_size(itup)], newitemoff):
         raise RuntimeError(f"failed to add new item to block {blkno}")
     if not isleaf:
         child = index.read(cblkno)
         set_opaque(child, flags=opaque(child).flags & ~BTP_INCOMPLETE_SPLIT)
-    index.on_event("insert", blkno=blkno, offnum=newitemoff, cblkno=cblkno)
+    index.on_event("insert", blkno=blkno, offnum=newitemoff, cblkno=cblkno,
+                   posting=nposting is not None)
 
 
 def split(index, blkno, cblkno, newitemoff, newitemsz, newitem):
@@ -148,6 +175,8 @@ def split(index, blkno, cblkno, newitemoff, newitemsz, newitem):
     oo = opaque(origpage)
     isleaf, isrightmost = is_leaf(oo), is_rightmost(oo)
     maxoff = origpage.max_offset()
+    if any(is_posting(origpage.get_item(n)) for n in range(first_data_key(oo), maxoff + 1)):
+        raise NotImplementedError("splitting a page that holds posting lists")
     explain = {}
     firstrightoff, newitemonleft = find_split_loc(origpage, newitemoff, newitemsz, newitem,
                                                   explain=explain)

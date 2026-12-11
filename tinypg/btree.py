@@ -21,8 +21,12 @@ Here:
     _bt_search(), on pages a read function hands out, so that a search
     can be given pages from different moments.
 
-tinypg's B-tree has one key column of type int4. Not here: posting list
-tuples (lesson 19), inserting and splitting (lesson 18), NULL keys,
+Posting list tuples, which deduplication makes (lesson 19), hold one key
+and a sorted list of heap TIDs: heap_tid() is their first, max_heap_tid()
+their last, and a search for a TID in between compares equal to them.
+
+tinypg's B-tree has one key column of type int4. Not here: inserting and
+splitting (lessons 18 and 19), NULL keys,
 INCLUDE columns, DESC order, backward scans, and the scan machinery above
 _bt_search() (_bt_first(), _bt_readpage()).
 """
@@ -112,17 +116,41 @@ def downlink(t):
 
 def heap_tid(t):
     """BTreeTupleGetHeapTID(): a pivot's tiebreaker TID if it kept one (at
-    its very end), else None; otherwise t_tid."""
+    its very end), else None; a posting list's first TID; otherwise
+    t_tid."""
     if is_pivot(t):
         if tid_of(t)[1] & BT_PIVOT_HEAP_TID_ATTR:
             return tid_at(t, tuple_size(t) - SIZE_OF_TID)
         return None
+    if is_posting(t):
+        return tid_at(t, posting_offset(t))
     return tid_of(t)
 
 
 def max_heap_tid(t):
     """BTreeTupleGetMaxHeapTID(): the tuple's (last) heap TID."""
+    if is_posting(t):
+        return tid_at(t, posting_offset(t) + (n_posting(t) - 1) * SIZE_OF_TID)
     return heap_tid(t)
+
+
+def n_posting(t):
+    """BTreeTupleGetNPosting(): a posting list tuple counts its TIDs in
+    t_tid's offset, beside BT_IS_POSTING."""
+    return tid_of(t)[1] & BT_OFFSET_MASK
+
+
+def posting_offset(t):
+    """BTreeTupleGetPostingOffset(): where the TIDs start, in t_tid's
+    block."""
+    return tid_of(t)[0]
+
+
+def posting_tids(t):
+    """A posting list tuple's heap TIDs, in order; a plain tuple's one."""
+    if is_posting(t):
+        return [tid_at(t, posting_offset(t) + i * SIZE_OF_TID) for i in range(n_posting(t))]
+    return [tid_of(t)]
 
 
 def tid_at(t, pos):
@@ -528,9 +556,26 @@ def compare(page, offnum, key, scantid=None):
         return 1 if h is None else 0
     if h is None:
         return 1
-    if scantid != h:
-        return -1 if scantid < h else 1
-    return 0
+    if scantid <= h or not is_posting(t):
+        return 0 if scantid == h else -1 if scantid < h else 1
+    # A scan TID within a posting list's range is equal to it.
+    return 1 if scantid > max_heap_tid(t) else 0
+
+
+def binsrch_posting(t, scantid):
+    """_bt_binsrch_posting(): where scantid goes in posting list t, which
+    compare() found equal to it: the first TID above it."""
+    tids = posting_tids(t)
+    low, high = 0, len(tids)
+    while high > low:
+        mid = low + (high - low) // 2
+        if scantid > tids[mid]:
+            low = mid + 1
+        elif scantid < tids[mid]:
+            high = mid
+        else:
+            return mid
+    return low
 
 
 def binsrch(page, key, scantid=None, probes=None):
@@ -611,8 +656,8 @@ def search(read, key, scantid=None, steps=None):
 
 
 __all__ = ["form_tuple", "is_pivot", "is_posting", "natts", "key_of", "downlink", "heap_tid",
-           "max_heap_tid", "set_natts", "set_downlink", "minus_infinity", "truncate", "describe",
+           "max_heap_tid", "n_posting", "posting_offset", "posting_tids", "set_natts", "set_downlink", "minus_infinity", "truncate", "describe",
            "Opaque", "opaque", "set_opaque", "is_leaf", "is_rightmost", "first_data_key",
            "pageinit", "Meta", "init_metapage", "get_meta", "set_meta", "add_item",
            "tuple_overwrite", "items", "Build", "build", "sort_add_tuple", "slide_left",
-           "compare", "binsrch", "Step", "moveright", "search"]
+           "compare", "binsrch_posting", "binsrch", "Step", "moveright", "search"]

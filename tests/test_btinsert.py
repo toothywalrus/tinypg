@@ -89,11 +89,13 @@ class InsertTest(unittest.TestCase):
         first = right.get_item(1)          # rightmost: no high key, item 1 is data
         self.assertEqual((len(first), natts(first)), (8, 0))
 
-    def test_equal_keys_are_lesson_19(self):
-        ix = ascending(407)
-        with self.assertRaises(NotImplementedError):
-            for i in range(60):
-                doinsert(ix, 100, tid(20000 + i))
+    def test_equal_keys_are_deduplicated_before_a_split(self):
+        events = []
+        ix = Index(build([]), lambda kind, **d: events.append(kind))
+        for i in range(1, 409):
+            doinsert(ix, i % 4, tid(i))
+        self.assertEqual(events.count("dedup"), 1)
+        self.assertNotIn("split", events)
 
     def test_find_split_loc_rightmost_keeps_ninety_percent_left(self):
         ix = ascending(407)

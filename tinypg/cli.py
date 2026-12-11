@@ -33,6 +33,7 @@ vm            lesson 15: the visibility map through the recorded steps
 freeze        lesson 16: the recorded freezing, and the xid jump
 btree         lesson 17: CREATE INDEX rebuilt by tinypg, and searches on its pages
 btinsert      lesson 18: the inserts of a session made again, splits and all
+btdedup       lesson 19: deduplication and bottom-up deletion made again
 """
 
 import argparse
@@ -3201,11 +3202,22 @@ def cmd_btree(args):
 def wal_line(kind, d):
     """A tinypg insert event as the B-tree WAL record PostgreSQL writes
     for it, in the short form tools/record_btree_inserts.py gives
-    pg_waldump's lines: type, the description's numbers, @ the blocks."""
+    pg_waldump's lines: type, the description's numbers, @ the blocks.
+    Lesson 19 adds INSERT_POST, DEDUP and DELETE (without its
+    snapshotConflictHorizon)."""
     if kind == "insert":
+        if d.get("posting"):
+            return f"INSERT_POST {d['offnum']} @{d['blkno']}"
         if d["cblkno"] is None:
             return f"INSERT_LEAF {d['offnum']} @{d['blkno']}"
         return f"INSERT_UPPER {d['offnum']} @{d['blkno']},{d['cblkno']}"
+    if kind == "dedup":
+        return f"DEDUP {d['nintervals']} @{d['blkno']}"
+    if kind == "delete":
+        nums = [len(d["deleted"]), len(d["updated"])] + list(d["deleted"])
+        for off, ptids in d["updated"]:
+            nums += [off, len(ptids)] + list(ptids)
+        return f"DELETE {' '.join(map(str, nums))} @{d['blkno']}"
     if kind == "split":
         blks = [d["blkno"], d["rblkno"]] + [b for b in (d["sibling"], d["cblkno"]) if b is not None]
         return (f"SPLIT_{'L' if d['newitemonleft'] else 'R'} {d['level']} {d['firstrightoff']}"
@@ -3269,6 +3281,106 @@ def replay_btree_inserts(fixture, on_step=None, on_event=None):
                                                if not e.startswith("INSERT_LEAF")],
                            "meta": index.meta(), "splits": list(splits)}, same)
     return ok
+
+
+def replay_btree_dedup(fixture, on_step=None, on_event=None):
+    """Lesson 19's fixture replayed. Each index starts from its pages as
+    the fixture has them before its first step, and tinypg makes each
+    statement's index inserts in turn, with the keys and heap TIDs the
+    rows got, and for an UPDATE the executor's hint that the key did not
+    change. A row version is dead once a later statement's UPDATE replaced
+    it: that is all tinypg is told about the heap. After each step every
+    page must be PostgreSQL's (as in lesson 18) and the WAL records the
+    same, deleted offsets and all. on_step(step, result, same) after each
+    step; on_event(kind, details, index) for every event."""
+    from .btinsert import Index, doinsert
+    events = []
+    current = {}
+
+    def record(kind, **d):
+        events.append((kind, d))
+        if on_event:
+            on_event(kind, d, current["index"])
+
+    indexes = {name: Index({b: Page(bytes.fromhex(h)) for b, h in enumerate(hexes)}, record)
+               for name, hexes in fixture["start"].items()}
+    dead = {name: set() for name in indexes}
+    ok = True
+    for step in fixture["steps"]:
+        events.clear()
+        index = current["index"] = indexes[step["index"]]
+        gone = dead[step["index"]]
+        for stmt in step["statements"]:
+            for key, blk, off in stmt["rows"]:
+                doinsert(index, key, (blk, off), stmt["unchanged"], lambda tid: tid in gone)
+            gone.update(tuple(t) for t in stmt["old"] or [])
+        lines = [wal_line(kind, d) for kind, d in events]
+        mine = [hashlib.sha256(masked(index.pages[b].data)).hexdigest()
+                for b in range(index.nblocks)]
+        theirs = step["pages"]
+        same_pages = sum(a == b for a, b in zip(mine, theirs)) if len(mine) == len(theirs) else 0
+        kept = all(masked(index.pages[int(b)].data) == masked(bytes.fromhex(h))
+                   for b, h in step["keep"].items())
+        wal = step["wal"]
+        same_wal = (len(lines) == wal["records"] and
+                    hashlib.sha256("\n".join(lines).encode()).hexdigest() == wal["sha256"])
+        same = same_pages == len(theirs) and kept and same_wal
+        ok &= same
+        if on_step:
+            on_step(step, {"pages": len(theirs), "same_pages": same_pages, "kept": kept,
+                           "records": len(lines), "same_wal": same_wal,
+                           "not_insert_leaf": [x for x in lines
+                                               if not x.startswith("INSERT_LEAF")],
+                           "events": list(events), "index": index}, same)
+    return ok
+
+
+def cmd_btdedup(args):
+    """Lesson 19: the sessions' inserts and UPDATEs made again by tinypg."""
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+
+    def show(step, r, same):
+        rows = [row for s in step["statements"] for row in s["rows"]]
+        n = len(step["statements"])
+        print(f"{step['label']} ({step['index']}): {len(rows)} insert{'s' * (len(rows) > 1)}"
+              + (f" from {n} UPDATEs" if step["statements"][0]["unchanged"] and n > 1 else ""))
+        print(f"   pages: {r['same_pages']} of {r['pages']} the same"
+              f"{'' if r['kept'] else ' (kept pages DIFFERENT)'}")
+        print(f"   WAL: {r['records']} B-tree records, PostgreSQL wrote"
+              f" {step['wal']['records']}{', the same' if r['same_wal'] else ', DIFFERENT'};"
+              " other than INSERT_LEAF:")
+        others = r["not_insert_leaf"]
+        for line in others if len(others) <= 6 else others[:3] + ["..."] + others[-2:]:
+            print(f"      {line if len(line) <= 72 else line[:68] + ' ...'}")
+        if len(others) > 6:
+            print(f"      ({len(others)} in all)")
+        deletes = [d for kind, d in r["events"] if kind == "delete"]
+        if len(deletes) > 1:
+            reads = {}
+            for d in deletes:
+                n = len(d["explain"]["visits"])
+                reads[n] = reads.get(n, 0) + 1
+            print(f"   {len(deletes)} bottom-up passes; heap blocks read: " + ", ".join(
+                f"{n} in {reads[n]}" for n in sorted(reads)))
+        shown = deletes[:1] + [d for d in deletes if len(d["explain"]["visits"]) > 1][:1]
+        for i, d in enumerate(shown):
+            x = d["explain"]
+            print(f"   pass {deletes.index(d) + 1}{'' if i == 0 else ', the first to read two blocks'}:"
+                  f" {x['ntids']} TIDs on block {d['blkno']}, {x['promising']} promising;"
+                  f" target {x['target']} bytes")
+            g = x["groups"]
+            print(f"      heap blocks in order: {g[0][0]} ({g[0][1]} TIDs, {g[0][2]} promising), "
+                  + ", ".join(f"{b} ({n}, {p})" for b, n, p in g[1:])
+                  + f"; {x['favorable']} favorable")
+            for blk, ndead, freed, target in x["visits"]:
+                print(f"      read {blk} with target {target}: {ndead} dead, {freed} bytes in all")
+            print(f"      deleted {len(d['deleted'])} items")
+        print(f"   {'(same)' if same else '(DIFFERENT)'}")
+
+    print("tinypg makes each index insert again on its own copy of the index; records as"
+          " 'TYPE numbers @blocks'")
+    return 0 if replay_btree_dedup(fixture, show) else 1
 
 
 def cmd_btinsert(args):
@@ -3399,6 +3511,10 @@ def main(argv=None):
     s = sub.add_parser("btinsert", help="lesson 18: inserts and page splits made again")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_btinsert)
+    s = sub.add_parser("btdedup", help="lesson 19: deduplication and bottom-up deletion"
+                       " made again")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_btdedup)
     s = sub.add_parser("btree", help="lesson 17: CREATE INDEX rebuilt, and searches")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_btree)
