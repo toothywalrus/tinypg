@@ -1,5 +1,7 @@
 """python3 -m tinypg inspect | fsm | trace | compare | trace-layout | trace-toast | trace-fsm
                   | trace-buffers | waldump | trace-wal | checksums | trace-checkpoint
+                  | recover | trace-recovery | clog | trace-xact | versions
+                  | trace-versions | snapshots | trace-snapshots | visibility | pruning
 
 inspect       print the pages of a table file, tinypg's or PostgreSQL's
 fsm           print a free space map file, tinypg's or PostgreSQL's
@@ -16,6 +18,16 @@ waldump       read the WAL bytes of lesson 6's recording with tinypg's reader
 trace-wal     the WAL and the heap pages through lesson 6's recording, as JSON
 checksums     pg_checksum_page() over the data file pages of lesson 7's recording
 trace-checkpoint  lesson 7's full-page images, hint and checkpoint, as JSON
+recover       lesson 8: crash recovery of a recorded crash
+trace-recovery  lesson 8's replay, as JSON
+clog          lesson 9: recorded pg_xact files and the records between
+trace-xact    lesson 9's sessions and commit log, as JSON
+versions      lesson 10: UPDATE and DELETE against PostgreSQL's pages
+trace-versions  lesson 10's page through its statements, as JSON
+snapshots     lesson 11: the recorded sessions' snapshots, replayed
+trace-snapshots  lesson 11's sessions and snapshots, as JSON
+visibility    lesson 12: the recorded reads, tuple by tuple
+pruning       lesson 13: heap_page_prune_opt() on the recorded reads
 """
 
 import argparse

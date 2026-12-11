@@ -22,7 +22,7 @@ left alone), updates that move to another page (with the free space map
 and the visibility map), row locks and MultiXacts in t_xmax, combo
 command IDs (a version deleted by the transaction that inserted it), TOAST,
 and the checks for concurrent updaters that heap_update() makes before it
-writes (lesson 12).
+writes (row locks, a later lesson).
 """
 
 import struct

@@ -234,7 +234,10 @@ class Backend:
     def end_statement(self):
         """SnapshotResetXmin() once the statement's snapshot is popped, and
         CommandCounterIncrement(), which moves to the next command id only
-        if this one was used to write something."""
+        if this one was used. PostgreSQL marks it used when a writing
+        statement starts (INSERT, UPDATE, DELETE, MERGE, SELECT FOR UPDATE),
+        even if it changes no row; tinypg's statements that write always
+        do, so here "used" is "wrote"."""
         if self.isolation == READ_COMMITTED:
             self.proc.xmin = INVALID_XID
         if self.wrote:
