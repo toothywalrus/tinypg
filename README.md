@@ -195,3 +195,7 @@ write them, so `compare` checks LZ4 tables by reading the server's pages.
   inserts its statements made (keys, heap TIDs, and for an UPDATE the
   old TIDs), the index's WAL records and its pages
 - `tools/pgrec.py`: what the recorders share
+
+## Licence
+
+MIT, see `LICENSE`.
