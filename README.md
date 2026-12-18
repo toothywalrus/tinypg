@@ -37,7 +37,7 @@ The code as it stands at the end of lesson N is the tag `lesson-NN`:
 | `lesson-19` | Deduplication and bottom-up deletion | Making room on a full leaf before splitting it: posting list tuples and `_bt_dedup_pass()` (with the single-value strategy), posting list splits, and bottom-up deletion with the heap's side of it (which blocks it reads, and when it stops); replayed to the server's pages and WAL records, deleted offsets and all |
 | `lesson-20` | Hash indexes | `hashint4()`, the metapage, bucket, overflow and bitmap pages, the arithmetic from a bucket to its block, and inserts with overflow pages, bucket splits, the cleanup after them and the squeeze that frees overflow pages; replayed to the server's pages and WAL records; searching |
 | `lesson-21` | GIN and GiST, briefly | reading both: GIN's entry tree, posting lists packed and unpacked with varbyte encoding, posting trees, the pending list, searches for all of or one of several keys; GiST's boxes for points, a search in a box, the nearest rows by best-first search, choosing a leaf by least enlargement; checked against the server's pages and answers |
-| `lesson-22` | From text to parse tree | a scanner with the server's 499 keywords, and a parser by precedence climbing for a part of SELECT, writing the raw parse tree as the server's `nodeToString()` does; compared with the server's trees and syntax errors on 3,000 random statements |
+| `lesson-22` | From text to parse tree | a scanner with the server's 499 keywords, and a parser by precedence climbing for a part of SELECT, writing the raw parse tree as the server's `nodeToString()` does; compared with the server's trees and syntax errors on 2,894 random statements |
 
 ```sh
 git checkout lesson-01
