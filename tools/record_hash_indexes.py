@@ -210,6 +210,11 @@ def attempt(c, out):
            "FROM pg_class WHERE relname ~ '^u_' ORDER BY relname;")
     r.look("SELECT maxbucket + 1 AS buckets, ntuples / (maxbucket + 1) AS per_bucket\n"
            "FROM hash_metapage_info(get_raw_page('u_url_h', 0));")
+    r.run("W", "ANALYZE u;\nREINDEX INDEX u_id_h;\nREINDEX INDEX u_url_h;")
+    r.look("SELECT relname, pg_size_pretty(pg_relation_size(oid)) AS size\n"
+           "FROM pg_class WHERE relname ~ '^u_' ORDER BY relname;")
+    r.look("SELECT maxbucket + 1 AS buckets, ntuples / (maxbucket + 1) AS per_bucket\n"
+           "FROM hash_metapage_info(get_raw_page('u_url_h', 0));")
     r.save("08-limits-and-size.txt")
     r.close()
 
