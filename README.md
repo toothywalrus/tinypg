@@ -36,6 +36,7 @@ The code as it stands at the end of lesson N is the tag `lesson-NN`:
 | `lesson-18` | B-tree insertion and page splits | Inserting one tuple at a time: the first root, `_bt_findsplitloc()`'s choice of split point (with PostgreSQL's own `pg_qsort()`), `_bt_split()`'s two halves, the parent's new downlink and new roots; 149,411 inserts replayed to the server's pages and B-tree WAL records |
 | `lesson-19` | Deduplication and bottom-up deletion | Making room on a full leaf before splitting it: posting list tuples and `_bt_dedup_pass()` (with the single-value strategy), posting list splits, and bottom-up deletion with the heap's side of it (which blocks it reads, and when it stops); replayed to the server's pages and WAL records, deleted offsets and all |
 | `lesson-20` | Hash indexes | `hashint4()`, the metapage, bucket, overflow and bitmap pages, the arithmetic from a bucket to its block, and inserts with overflow pages, bucket splits, the cleanup after them and the squeeze that frees overflow pages; replayed to the server's pages and WAL records; searching |
+| `lesson-21` | GIN and GiST, briefly | reading both: GIN's entry tree, posting lists packed and unpacked with varbyte encoding, posting trees, the pending list, searches for all of or one of several keys; GiST's boxes for points, a search in a box, the nearest rows by best-first search, choosing a leaf by least enlargement; checked against the server's pages and answers |
 
 ```sh
 git checkout lesson-01
@@ -88,6 +89,8 @@ python3 -m tinypg btree tests/fixtures/pg19_btree_pages.json
 python3 -m tinypg btinsert tests/fixtures/pg19_btree_inserts.json
 python3 -m tinypg btdedup tests/fixtures/pg19_btree_dedup.json
 python3 -m tinypg hash tests/fixtures/pg19_hash.json
+python3 -m tinypg gin tests/fixtures/pg19_gin_gist.json
+python3 -m tinypg gist tests/fixtures/pg19_gin_gist.json
 ```
 
 `inspect` reads any heap file whose column types tinypg knows (`bool`,

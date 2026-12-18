@@ -35,6 +35,8 @@ btree         lesson 17: CREATE INDEX rebuilt by tinypg, and searches on its pag
 btinsert      lesson 18: the inserts of a session made again, splits and all
 btdedup       lesson 19: deduplication and bottom-up deletion made again
 hash          lesson 20: a hash index grown again, bucket splits and all
+gin           lesson 21: a GIN index read: its entries, posting lists and searches
+gist          lesson 21: a GiST index on points read: its boxes and searches
 """
 
 import argparse
@@ -3457,6 +3459,115 @@ def cmd_hash(args):
     return 0 if replay_hash(fixture, show) else 1
 
 
+def hex_reader(hexes):
+    """A read function over pages kept as hex."""
+    pages = [Page(bytes.fromhex(h)) for h in hexes]
+    return lambda blkno: pages[blkno]
+
+
+def cmd_gin(args):
+    """Lesson 21: the GIN index's entries against the table's rows, and the
+    searches again."""
+    from .gin import GinIndex, encode_posting
+    with open(args.fixture) as f:
+        g = json.load(f)["gin"]
+    rows = {tuple(tid): keys for tid, keys in g["rows"]}
+    ok = True
+
+    def check(label, good):
+        nonlocal ok
+        ok &= good
+        print(f"{label}: {'same' if good else 'DIFFERENT'}")
+
+    ix = GinIndex(hex_reader(g["pages"]))
+    entries = list(ix.entries())
+    print(f"{len(rows)} rows with {sum(map(len, rows.values()))} keys in all,"
+          f" {len(entries)} entries in the index")
+    for e in entries:
+        if e.key in (1, 2, 50, 97):
+            tids = ix.rows_of(e)
+            where = (f"posting tree, root block {e.tree}" if e.tree is not None
+                     else f"list of {len(e.packed)} bytes in the entry")
+            print(f"   key {e.key}: {len(tids)} rows, {where}")
+    e = next(e for e in entries if e.key == 97)
+    tids = ix.rows_of(e)
+    print(f"   key 97 starts {', '.join(f'({b},{o})' for b, o in tids[:4])}")
+    print(f"   packed {e.packed[:8].hex(' ')} | {e.packed[8:14].hex(' ')} ...")
+    check("every entry's rows, from the table's arrays",
+          {e.key: ix.rows_of(e) for e in entries}
+          == {k: [t for t, keys in rows.items() if k in keys]
+              for k in sorted({k for keys in rows.values() for k in keys})})
+    check("every list in an entry, packed again",
+          all(encode_posting(ix.rows_of(e)) == e.packed for e in entries if e.tree is None))
+    for op, queries in (("@>", g["contains"]), ("&&", g["overlaps"])):
+        for text, theirs in queries:
+            keys = [int(k) for k in text.split(",")]
+            ix.reads.clear()
+            mine = (ix.contains if op == "@>" else ix.overlaps)(keys)
+            check(f"divs {op} '{{{text}}}': {len(mine)} rows, index blocks read"
+                  f" {' '.join(map(str, ix.reads))}", [list(t) for t in mine] == theirs)
+    ix = GinIndex(hex_reader(g["pending_pages"]))
+    check(f"pending list: {len(ix.pending())} rows",
+          ix.pending() == {tuple(t): keys for t, keys in g["added"]})
+    check("divs @> '{77,91}' with it", ix.contains([77, 91])
+          == [t for t, keys in list(rows.items()) + list(ix.pending().items())
+              if {77, 91} <= set(keys)])
+    ix = GinIndex(hex_reader(g["cleaned_pages"]))
+    check("cleaned: no row pending, the same answer",
+          not ix.pending() and ix.contains([77, 91])[-1] == tuple(g["added"][-1][0]))
+    return 0 if ok else 1
+
+
+def cmd_gist(args):
+    """Lesson 21: the GiST index's boxes against the points under them, and
+    the searches again."""
+    from .gist import Box, choose, is_leaf, items, nearest, penalties, search
+    with open(args.fixture) as f:
+        g = json.load(f)["gist"]
+    points = {tuple(tid): (x, y) for tid, x, y in g["rows"]}
+    read = hex_reader(g["pages"])
+    ok = True
+
+    def check(label, good):
+        nonlocal ok
+        ok &= good
+        print(f"{label}: {'same' if good else 'DIFFERENT'}")
+
+    root = items(read(0))
+    leaves = [it.block for it in root]
+    assert not is_leaf(read(0)) and all(is_leaf(read(b)) for b in leaves)
+    print(f"{len(points)} points on {len(leaves)} leaves")
+    check("every point, from the table",
+          {(it.block, it.offset): (it.box.x1, it.box.y1) for b in leaves for it in items(read(b))}
+          == points)
+
+    def around(blkno):
+        box, *rest = [it.box for it in items(read(blkno))]
+        for b in rest:
+            box = box.union(b)
+        return box
+
+    check("every box in the root, from the points under it",
+          all(it.box == around(it.block) for it in root))
+    for text, theirs in g["in_box"]:
+        x2, y2, x1, y1 = (float(v) for v in text.replace("(", "").replace(")", "").split(","))
+        q = Box(max(x1, x2), max(y1, y2), min(x1, x2), min(y1, y2))
+        found, reads = search(read, q)
+        check(f"at <@ '{text}': {len(found)} points, index blocks read"
+              f" {' '.join(map(str, reads))}", sorted(map(list, found)) == theirs)
+    found, reads = nearest(read, 50, 50, 3)
+    check(f"nearest three to (50,50): index blocks read {' '.join(map(str, reads))}",
+          [list(t) for t, _ in found] == g["nearest"])
+    x, y = g["new_point"]
+    box = Box(x, y, x, y)
+    grow = sorted(penalties(read(0), box))
+    print(f"a new point ({x:g},{y:g}): the boxes would grow by "
+          + ", ".join(f"{p:.2f} (block {b})" for p, b in grow[:3]) + ", ...")
+    check(f"least for block {choose(read(0), box)}; the server chose block {g['went_to'][0]}",
+          [choose(read(0), box)] == g["went_to"])
+    return 0 if ok else 1
+
+
 def cmd_btinsert(args):
     """Lesson 18: the session's inserts made again by tinypg."""
     with open(args.fixture) as f:
@@ -3589,6 +3700,12 @@ def main(argv=None):
                        " made again")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_btdedup)
+    s = sub.add_parser("gin", help="lesson 21: a GIN index read, and searches on it")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_gin)
+    s = sub.add_parser("gist", help="lesson 21: a GiST index on points read, and searches on it")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_gist)
     s = sub.add_parser("hash", help="lesson 20: a hash index grown again, bucket splits and all")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_hash)
