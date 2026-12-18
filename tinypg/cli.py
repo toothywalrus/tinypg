@@ -37,6 +37,8 @@ btdedup       lesson 19: deduplication and bottom-up deletion made again
 hash          lesson 20: a hash index grown again, bucket splits and all
 gin           lesson 21: a GIN index read: its entries, posting lists and searches
 gist          lesson 21: a GiST index on points read: its boxes and searches
+parse         lesson 22: the raw parse tree of a SELECT
+compare-parser  lesson 22: tinypg's trees and syntax errors against the server's
 """
 
 import argparse
@@ -3459,6 +3461,58 @@ def cmd_hash(args):
     return 0 if replay_hash(fixture, show) else 1
 
 
+def cmd_parse(args):
+    """Lesson 22: a SELECT's tokens and raw parse tree."""
+    from .parser import NotInSubset, ParseError, out, parse, scan, tree
+    try:
+        if args.tokens:
+            print(" ".join(t.kind if t.kind == t.text.lower() else f"{t.kind}({t.text})"
+                           for t in scan(args.sql)[:-1]))
+        for stmt in parse(args.sql):
+            print(out(stmt) if args.raw else "\n".join(tree(stmt)))
+    except ParseError as e:
+        print(f"ERROR:  {e} (byte {e.location})")
+        return 1
+    except NotInSubset as e:
+        print(f"not in tinypg's subset: {e}")
+        return 2
+    return 0
+
+
+def cmd_compare_parser(args):
+    """Lesson 22: every recorded statement parsed again. A tree must be the
+    server's, character for character, and a syntax error must have its
+    message and point at the same character."""
+    from .parser import NotInSubset, ParseError, out, parse
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+    differ = 0
+    for name in ("chosen", "random"):
+        counts = {"trees the same": 0, "errors the same": 0, "outside the subset": 0}
+        for sql, theirs in fixture[name]:
+            try:
+                text = out(parse(sql))
+                same = text == theirs.get("trees") or theirs.get("sha256") == hashlib.sha256(
+                    text.encode()).hexdigest()[:16]
+                kind = "trees the same"
+            except ParseError as e:
+                text = str(e)
+                character = len(sql.encode()[:e.location].decode()) + 1
+                same = (text, character) == (theirs.get("error"), theirs.get("character"))
+                text += f" at character {character}"
+                kind = "errors the same"
+            except NotInSubset:
+                same, kind = True, "outside the subset"
+            if same:
+                counts[kind] += 1
+            else:
+                differ += 1
+                print(f"DIFFERENT: {sql}\n  tinypg: {text}\n  server: {theirs}")
+        print(f"{len(fixture[name])} {name} statements: "
+              + ", ".join(f"{n} {k}" for k, n in counts.items()))
+    return 1 if differ else 0
+
+
 def hex_reader(hexes):
     """A read function over pages kept as hex."""
     pages = [Page(bytes.fromhex(h)) for h in hexes]
@@ -3700,6 +3754,14 @@ def main(argv=None):
                        " made again")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_btdedup)
+    s = sub.add_parser("parse", help="lesson 22: the raw parse tree of a SELECT")
+    s.add_argument("sql")
+    s.add_argument("--tokens", action="store_true", help="print the tokens first")
+    s.add_argument("--raw", action="store_true", help="the tree as the server writes it")
+    s.set_defaults(run=cmd_parse)
+    s = sub.add_parser("compare-parser", help="lesson 22: trees and errors against the server's")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_compare_parser)
     s = sub.add_parser("gin", help="lesson 21: a GIN index read, and searches on it")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_gin)
