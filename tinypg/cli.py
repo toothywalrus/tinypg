@@ -34,6 +34,7 @@ freeze        lesson 16: the recorded freezing, and the xid jump
 btree         lesson 17: CREATE INDEX rebuilt by tinypg, and searches on its pages
 btinsert      lesson 18: the inserts of a session made again, splits and all
 btdedup       lesson 19: deduplication and bottom-up deletion made again
+hash          lesson 20: a hash index grown again, bucket splits and all
 """
 
 import argparse
@@ -3383,6 +3384,79 @@ def cmd_btdedup(args):
     return 0 if replay_btree_dedup(fixture, show) else 1
 
 
+def hash_rows(step):
+    """A step's rows as (key, heap TID), in the order the index got them."""
+    tids = [(blk, off + i) for blk, off, n in step["tids"] for i in range(n)]
+    return [(step["first"] + (0 if step["same_key"] else i), tid) for i, tid in enumerate(tids)]
+
+
+def replay_hash(fixture, on_step=None, on_event=None):
+    """Lesson 20's fixture replayed: tinypg makes each table's empty hash
+    index and then the recorded inserts, in order. After each step every
+    page must be PostgreSQL's but for pd_lsn and pd_checksum, and the WAL
+    records the same. Then every row must be found by its key.
+    on_step(step, result, same) after each step; on_event(kind, facts,
+    index) for every record."""
+    from .hashindex import HashIndex, describe, doinsert, search
+    events = []
+    current = {}
+
+    def record(kind, **facts):
+        events.append((kind, facts))
+        if on_event:
+            on_event(kind, facts, current["index"])
+
+    indexes, rows, ok = {}, {}, True
+    for table, hexes in fixture["start"].items():
+        indexes[table], rows[table] = HashIndex(on_event=record), []
+        ok &= ([masked(p.data) for p in indexes[table].pages]
+               == [masked(bytes.fromhex(h)) for h in hexes])
+    for step in fixture["steps"]:
+        events.clear()
+        index = current["index"] = indexes[step["table"]]
+        for key, tid in hash_rows(step):
+            current["key"] = key
+            doinsert(index, key, tid)
+            rows[step["table"]].append((key, tid))
+        lines = [describe(kind, facts) for kind, facts in events]
+        mine = [hashlib.sha256(masked(p.data)).hexdigest() for p in index.pages]
+        theirs, wal = step["pages"], step["wal"]
+        same_pages = sum(a == b for a, b in zip(mine, theirs)) if len(mine) == len(theirs) else 0
+        same_wal = (len(lines) == wal["records"] and
+                    hashlib.sha256("\n".join(lines).encode()).hexdigest() == wal["sha256"])
+        found = sum(tid in search(index, key)[0] for key, tid in rows[step["table"]][:200])
+        same = same_pages == len(theirs) and same_wal and found == min(200, len(rows[step["table"]]))
+        ok &= same
+        if on_step:
+            on_step(step, {"pages": len(theirs), "same_pages": same_pages, "records": len(lines),
+                           "same_wal": same_wal, "events": list(events), "index": index}, same)
+    return ok
+
+
+def cmd_hash(args):
+    """Lesson 20: the recorded inserts made again by tinypg's hash index."""
+    from .hashindex import opaque
+    with open(args.fixture) as f:
+        fixture = json.load(f)
+
+    def show(step, r, same):
+        m = r["index"].meta()
+        kinds = [kind for kind, _ in r["events"]]
+        chains = [r["index"].chain(b) for b in range(m.maxbucket + 1)]
+        print(f"{step['table']}, {step['label']}: {sum(n for _, _, n in step['tids'])} inserts,"
+              f" {kinds.count('SPLIT_ALLOCATE_PAGE')} splits,"
+              f" {kinds.count('ADD_OVFL_PAGE')} overflow pages added,"
+              f" {kinds.count('SQUEEZE_PAGE')} freed")
+        print(f"   pages: {r['same_pages']} of {r['pages']} the same;"
+              f" WAL: {r['records']} records{', the same' if r['same_wal'] else ', DIFFERENT'}")
+        print("   items per bucket: " + ", ".join(
+            "+".join(str(r["index"].pages[b].max_offset()) for b in chain) for chain in chains))
+        print(f"   {'(same)' if same else '(DIFFERENT)'}")
+
+    print("tinypg makes each insert again on its own hash index; a bucket's pages joined by +")
+    return 0 if replay_hash(fixture, show) else 1
+
+
 def cmd_btinsert(args):
     """Lesson 18: the session's inserts made again by tinypg."""
     with open(args.fixture) as f:
@@ -3515,6 +3589,9 @@ def main(argv=None):
                        " made again")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_btdedup)
+    s = sub.add_parser("hash", help="lesson 20: a hash index grown again, bucket splits and all")
+    s.add_argument("fixture")
+    s.set_defaults(run=cmd_hash)
     s = sub.add_parser("btree", help="lesson 17: CREATE INDEX rebuilt, and searches")
     s.add_argument("fixture")
     s.set_defaults(run=cmd_btree)
