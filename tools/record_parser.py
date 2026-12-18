@@ -10,7 +10,8 @@ cluster at the end. The database has no tables of ours: none is needed.
 
   01 the raw parse tree of a query on a table that doesn't exist
      (debug_print_raw_parse), and the error that comes after it.
-  02 a failed transaction: what is still parsed there.
+  02 a failed transaction: what is still parsed there. Two statements in
+     one message (psql's \\;): an error in the second stops the first too.
   03 precedence, by results and by errors.
   04 keywords: the four categories, and words as names.
   05 tinypg's tokens and tree for the query of 01.
@@ -183,6 +184,8 @@ def attempt(c, out):
     w.run("SELECT 1;")
     w.run("SELECT 1 +;")
     w.run("ROLLBACK;")
+    w.run("SELECT 1 \\; SELECT 2;")
+    w.run("SELECT 1 \\; SELECT 2 +;")
     save("02-failed-transaction.txt")
 
     w.run("SELECT 2 + 3 * 4 AS a, 2 ^ 3 ^ 2 AS b, -2 ^ 2 AS c, NOT 1 = 2 AS d;")
